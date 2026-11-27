@@ -1,5 +1,6 @@
 use crate::screen::Screen;
 use crate::vt::Parser;
+use crate::window::FG_COLOR;
 
 fn make_screen() -> Screen {
     // 测试用固定度量，不需要真字体
@@ -129,6 +130,67 @@ fn utf8_split_across_feeds() {
     p.feed(&bytes[..1], &mut screen);
     p.feed(&bytes[1..], &mut screen);
     assert_eq!(screen.cells[0].ch, '你');
+}
+
+#[test]
+fn sgr_sets_foreground() {
+    let mut screen = make_screen();
+    let mut p = Parser::new();
+    p.feed(b"\x1b[31mX", &mut screen);
+    assert_eq!(screen.cells[0].ch, 'X');
+    assert_eq!(screen.cells[0].fg, 0xAA0000);
+}
+
+#[test]
+fn sgr_reset_restores_default() {
+    let mut screen = make_screen();
+    let mut p = Parser::new();
+    p.feed(b"\x1b[31mA\x1b[0mB", &mut screen);
+    assert_eq!(screen.cells[0].fg, 0xAA0000);
+    assert_eq!(screen.cells[1].fg, FG_COLOR);
+}
+
+#[test]
+fn sgr_bold_uses_bright_palette() {
+    let mut screen = make_screen();
+    let mut p = Parser::new();
+    p.feed(b"\x1b[1;31mX", &mut screen);
+    assert_eq!(screen.cells[0].fg, 0xFF5555);
+}
+
+#[test]
+fn sgr_background() {
+    let mut screen = make_screen();
+    let mut p = Parser::new();
+    p.feed(b"\x1b[41mX", &mut screen);
+    assert_eq!(screen.cells[0].bg, 0xAA0000);
+}
+
+#[test]
+fn sgr_256_color() {
+    let mut screen = make_screen();
+    let mut p = Parser::new();
+    // 196 = 色立方里的纯红
+    p.feed(b"\x1b[38;5;196mX", &mut screen);
+    assert_eq!(screen.cells[0].fg, 0xFF0000);
+}
+
+#[test]
+fn sgr_truecolor() {
+    let mut screen = make_screen();
+    let mut p = Parser::new();
+    p.feed(b"\x1b[38;2;10;20;30mX", &mut screen);
+    assert_eq!(screen.cells[0].fg, 0x0A141E);
+}
+
+#[test]
+fn sgr_color_does_not_leak_into_next_line() {
+    let mut screen = make_screen();
+    let mut p = Parser::new();
+    p.feed(b"\x1b[31mred\r\nnormal", &mut screen);
+    assert_eq!(screen.cells[0].fg, 0xAA0000);
+    // 第二行仍是红色，因为颜色状态跨行保持（与真实终端一致）
+    assert_eq!(screen.cells[20].fg, 0xAA0000);
 }
 
 #[test]

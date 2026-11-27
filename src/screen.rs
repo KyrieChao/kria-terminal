@@ -91,21 +91,19 @@ impl Screen {
         }
     }
 
-    pub fn put(&mut self, x: usize, y: usize, ch: char) {
-        if x < self.cols && y < self.rows {
-            self.cells[y * self.cols + x].ch = ch;
-        }
-    }
-
     /// 在光标处写字并前进，到行尾自动换行；宽字符占两格
-    pub fn write_char(&mut self, ch: char) {
+    pub fn write_char(&mut self, ch: char, fg: u32, bg: u32) {
         let w = if is_wide(ch) { 2 } else { 1 };
         // 剩余空间放不下宽字符时先换行，避免把字劈成两半
         if self.cx + w > self.cols {
             self.cx = 0;
             self.line_feed();
         }
-        self.put(self.cx, self.cy, ch);
+        if let Some(cell) = self.cells.get_mut(self.cy * self.cols + self.cx) {
+            cell.ch = ch;
+            cell.fg = fg;
+            cell.bg = bg;
+        }
         self.cx += w;
         if self.cx >= self.cols {
             self.cx = 0;
