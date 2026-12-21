@@ -1,0 +1,3 @@
+# .kria_terminal.toml：项目标记文件，本文件所在目录即项目根
+# 第一版只用于声明根，不在此处放 ignore / env 等配置
+root = "."

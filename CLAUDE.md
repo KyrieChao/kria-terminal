@@ -2,174 +2,190 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-## 项目现状
+## 项目定位：Kria-Terminal 是对象流执行环境
 
-做一个属于自己的终端（Terminal）。当前进度：**自研 shell 内核的第一阶段已完成**——REPL、lexer、parser、builtin 四个模块可运行，外部命令已能通过 `std::process::Command` 执行（靠 `spawn` + `wait` 继承父进程的 stdio）。**PTY / VT 解析 / 渲染 / ToolRunner 尚未开始。**
+**它不是终端模拟器，而是替代 shell 的执行环境**：所有命令（内建 + 外部）都是结构化对象流，人类界面只是它的一个前端。
 
-**实现路线（用户 2026-11-18 确认）：先用现成库做出能跑的版本，后续是否自研核心（VT 解析 / PTY / 渲染 / ToolRunner）视情况再定。** 不要拿"必须纯手写"当硬约束，也不要在基础设施上卡住出不了成果；每个借用现成实现的模块，在代码里标注一下"将来可作为自研候选"即可。
+```
+       人（文本输入 / 屏幕渲染）         AI（结构化请求 / 类型化结果）
+              │                                   │
+    Interactive Interface               Agent Interface
+              └───────────────┬───────────────────┘
+                              ▼
+                  Shared Execution Engine
+                  ├─ Object Model      类型与对象
+                  ├─ Pipeline Engine   对象流编排
+                  ├─ System Runtime    文件 / 进程 / 网络 / 系统
+                  └─ Security          权限与执行控制
+                              ▼
+                       Operating System
+```
 
-语言不限，Rust 是主选（安全性），项目内可以多语言混用。`Cargo.toml` 的 `clap` / `serde` / `serde_json` 是为后续 ToolRunner 的结构化 I/O 预留的，**当前源码尚未使用**。
+**两个入口共用同一个执行引擎、同一套对象模型和命令实现**，不是两条独立执行路径。人类敲 `fs.list` 与 AI 发 `fs.list` 调用同一个函数。
 
-设计依据见项目外的笔记：`D:\Lan\文件\东方瑞通\笔记\工具使用说明\Kria\Kria-15_2026_11_06.md`（这个终端项目的核心设计文档）。
+### 三种执行模式（第一版做前两种）
 
-## 环境状态
+| 模式 | 代表 | 数据交互 | 第一版 |
+| :--- | :--- | :--- | :--- |
+| Native Command | `fs.list()`、`process.list()`、`sys.info()` | 类型化对象流 | **P0** |
+| External Batch | `git`、`cargo`、`curl` | 子进程 stdin/stdout/stderr | **P0** |
+| External Interactive | `vim`、`ssh`、`top` | PTY + 终端控制语义 | 推迟（P1） |
+
+- **External Interactive 推迟**：难点不在转义（旧 `vt.rs` 曾实现 CSI/OSC/SGR 等大部分序列），而在终端控制语义——前台进程组、`SIGWINCH` resizing、raw/cooked `termios` 恢复、作业控制。旧的 `vt.rs` / `pty.rs` / `window.rs` 已删除，旧提交在 git 历史，留到 P1 复活。
+- **Agent 不应为了看进程去起 `top` 再解析屏幕**——应调 `process.list()` 拿类型化信息。
+
+### 目标平台：Linux
+
+第一版以 Linux 系统能力为准。当前开发机是 Windows 11，代码里的 `#[cfg(windows)]` 分支（字体路径、剪贴板、键状态、`cmd.exe` 启动）只是开发机适配，不是长期方向。
+
+### 架构变更史（2026-12 定案）
+
+之前"双通道"理解（人走 PTY→真 shell，AI 走 ToolRunner→起子进程）**已废弃**。新理解是"两个入口、一个引擎、对象流"；外部交互式程序走独立的 P1 模式。
+
+## 设计决策（2026-12 定案，尚未落到代码）
+
+### 标识符原则：不靠上下文猜
+
+| 写法 | 含义 |
+| :--- | :--- |
+| `.size` | 当前管道项的字段；`.owner.name` 可嵌套 |
+| `$minSize` | 变量（`let` 定义）；`$config.owner` 变量内取字段 |
+| `File` | 枚举成员 / 类型标签（PascalCase 首字母大写） |
+
+**强制**：字段必须 `.size`，变量必须 `$minSize`，不接受裸标识符；即使同名（`let size` 与 `.size`）也无歧义。查看变量值只能用 `$x` 或 `vars get x`，不通过裸 `x` 猜。
+
+### 变量：会话变量（`let`）与 OS 环境变量是两层
+
+| 概念 | 归属 | 范围 | 命令 |
+| :--- | :--- | :--- | :--- |
+| **Kria 会话变量**（`let x = 20`） | Kria 运行时 | 只在 Kria 内部，子进程看不到 | `let`、`vars list` / `vars get x` / `vars clear` |
+| **OS 环境变量**（`PATH`、`HOME`） | OS，每个进程一份 | 子进程继承 | `sys.env.list` / `sys.env.get` / `sys.env.set` / `sys.env.refresh` |
+| **shell 状态**（cwd、上次目录） | Kria `Shell` | `cd` 改的 | `cd` |
+
+`let` 是会话变量，不是 `export`。**环境刷新不必关闭重开**：`sys.env.refresh` 重新读取环境文件（`.profile` / `/etc/environment` 等）更新会话环境；OS 标准接口不会把父进程的新环境推给已有进程，这是平台边界不是缺陷。
+
+### 示例（nushell 风格管道）
+
+```nu
+let minSize = 1MiB
+
+fs.list "."
+| filter { .size > $minSize && .type == File }
+| sort-by .size --desc
+| pick .name .size
+| take 5
+```
+
+### P0 语法范围
+
+| 类别 | 内容 |
+| :--- | :--- |
+| 语句 | `let name = expr`、管道 `\|` 连接 |
+| 字面量 | 整数、字符串、布尔、带单位大小（`1MiB` = 1024 进制 / `1MB` = 1000 进制）、枚举 |
+| 表达式 | 字段 `.x` / 嵌套 `.a.b`、变量 `$x`、比较 `> < >= <= == !=`、逻辑 `&& \|\| !` |
+| 算子 | `filter { ... }`、`sort-by .field [--desc]`、`pick .f1 .f2`、`take <n>`、`count`、`get .field` |
+| 值类型 | 通用 `Value`（Null/Bool/Int/Float/Str/Bytes/List/Record/Table）+ 领域对象 = 带 `type_tag` 的 Record |
+
+**第一版不做**：算术 `+ - * /`、函数定义、字符串插值、`if/else`、闭包捕获、`map`/`reduce`/`join`、`GroupBy`、重定向、`$(...)` 命令替换、通配符语法糖（用 `fs.glob`）。遇到明确报"暂不支持"，不静默。
+
+**变量作用域第一版只有一层**：`let` 全局可见；`filter { ... }` 里 `.x` 永远指管道当前项。
+**对象形态**：领域对象是带 `type_tag: String` 的 `Record`（`fields: BTreeMap<String, Value>`），不是强类型 enum——加新命令不必改 enum 重新编译。
+
+### 命令面
+
+| 域 | P0 | P1 | P2（带 Security 分级） |
+| :--- | :--- | :--- | :--- |
+| **fs.*** | `fs.list`、`fs.stat`、`fs.read`、`fs.write`、`fs.delete`、`fs.mkdir` | `fs.glob`、`fs.exists` | — |
+| **process.*** | — | `process.list`、`process.get` | `process.kill` |
+| **sys.*** | — | `sys.info`、`sys.memory`、`sys.cpu`、`sys.disk`、`sys.load`、`sys.users`、`sys.env.list/get` | `sys.service`、`sys.hostname set`、`sys.mount/unmount`、`sys.shutdown`、`sys.reboot`、`sys.set-time` |
+| **net.*** | — | — | `net.listen`、`net.connections` |
+| **text.*** | — | `text.grep`、`text.lines` | — |
+| **外部出口** | — | `run <program> <args...>`（External Batch，返回 `command.result`） | — |
+| **变量** | `let`、`vars list/get/clear` | | — |
+
+`fs.entry` 字段：`name`、`path`（绝对路径）、`relative_path`（相对项目根；根探测优先级：`.kria_terminal.toml` 显式文件 → `.git`/`Cargo.toml`/`package.json` 等标记 → cwd 回退）、`size`、`type`（`File`/`Dir`/`Symlink`）、`mode`、`modified`、`accessed`、`created`、`readonly`、`symlink_target`（时间字段缺省/非链接/跨盘符为 `Null`；`fs.stat` 与 `fs.list` 都不跟随符号链接）。
+`process.info`：`pid`、`ppid`、`name`、`cmdline`、`state`、`mem_bytes`、`cpu_percent`；`net.port`：`protocol`、`local_addr`、`local_port`、`state`、`pid`；`text.match`：`path`、`line_no`、`line`；`command.result`：`program`、`args`、`exit_code`、`success`、`stdout`、`stderr`、`duration_ms`。
+
+**sys.* 只读与写分离**：查询类（`sys.info`/`sys.memory`/`sys.disk`/...）安全、AI 可自由调；控制类（`shutdown`/`reboot`/`hostname`/`service`/`mount`/`set-time`）一律 `dangerous`/`destructive`，必须人工确认。
+
+### 执行模型：惰性流式（2026-12 定案）
+
+管道里传的是**惰性流**（迭代器），不是整包 List。命令签名统一 `Stream -> Stream`：
+
+- source（`fs.list`）返回**惰性迭代器**：每拉取一项才读一个目录项、构造 Record、做 stat
+- 过滤/变换算子（`filter`、`pick`、`take`、`get`）是迭代器适配器，拉一个处理一个
+- `take <n>` 短路：凑够 n 个就不再拉后面的（`fs.list | filter | take 5` 不会遍历完整目录）
+- **障碍算子**（`sort-by`、`count`，未来的 `group-by`）必须收齐全量，内部 collect 后再继续
+- `let` 绑定是 eager 边界：变量存的是 List（值语义，可重复使用）；流只在管道内部存在
+- 流中 item 是 `Result<Value, Error>`；程序性错误（如字段不存在）中止
+- 输出时机：人侧可边消费边渲染（或收齐后画表格）；AI 侧 collect 成 JSON 数组
+- 惰性流天然单遍，**不需要谓词下推**（「先造全量 List 再 filter」的模型已废弃）
+
+### 架构约束
+
+- **同一棵 AST，两个入口**：人的文本经 lexer/parser 成 AST；AI 的 JSON 也映射到同一 AST 节点。
+- 表达式是 AST 节点，不是字符串；运行时做类型检查（字符串和 `1MiB` 比大小要报错）。
+- 命名只用一套：`pick` / `sort-by` / `take` / `filter`，不做 `where` / `select` 别名。
+- 中间对象在管道里靠引用传递，**不经过文本序列化**。
+- 外部重型工具（`git`/`cargo`/`docker`）走库/API 而非 CLI 是长期方向；第一版统一走 External Batch。ssh 远端对象流需远端部署同一 runtime，属于后续专项。
+
+## 当前代码结构（对象流原型）
+
+旧文本 shell 与 GUI/VT/PTY 模块已删除（旧提交在 git 历史）；现在是最小的对象流原型：
+
+```
+main.rs      REPL 循环（读行 → parse → run_pipeline），`exit` 退出；只做模块接线
+  ├─ syntax.rs   Stage / Arg{Word,Path,Quoted,Block} + split_stages / tokenize / parse
+  ├─ path.rs     is_path_like 跨平台路径形态识别（PathStyle::{Auto,Posix,Windows,Any}）
+  ├─ value.rs    Value{Null,Bool,Int,Str,Record} + Stream + CmpOp + compare（Null 比较语义）
+  ├─ expr.rs     Expr / ETok / lex_expr / ExprParser / parse_expr / eval（filter/stat 条件）
+  ├─ context.rs  Context{project_root}（discover / cd）、find_project_root、relative_under、home_dir
+  ├─ fs_cmd.rs   fs.list / fs.stat → Stream；metadata_to_record；mode_string；format_time（本地时区）
+  ├─ ops.rs      filter_stream（惰性过滤适配器）
+  ├─ pipeline.rs run_pipeline：分派 fs.list / fs.stat / filter / stat / cd，串流并选渲染模式
+  └─ render.rs   RenderMode{Name,Detail,Fields} + render_stream / detail_line / fields_block
+```
+
+已实现命令：`fs.list [path]`（默认 `.`）、`fs.stat <path...>`、`cd [path]`、`filter { 条件 }`、`stat [{ 条件 }]`（`ls -l` 风格详情视图）、`exit`。
+`fs.entry` 字段：`name`、`path`（绝对路径）、`relative_path`（相对项目根；根探测优先级：`.kria_terminal.toml` 显式文件 → `.git`/`Cargo.toml`/`package.json` 等标记 → cwd 回退）、`size`、`type`（`File`/`Dir`/`Symlink`）、`mode`、`modified`、`accessed`、`created`、`readonly`、`symlink_target`（时间字段缺省/非链接/跨盘符为 `Null`；`fs.stat` 与 `fs.list` 都不跟随符号链接）。
+
+
+### 测试布局
+
+- 单元测试写在**模块内部**（`#[cfg(test)] mod tests`），当前只有 `src/path.rs` 的 2 个测试；旧的 `tests/unit/*` 与 `tests/clear.rs` 已随老 shell 一起删除。
+- crate 是 **bin-only**（无 `src/lib.rs`），测试过滤直接 `cargo test <子串>`，**不要用 `--lib` / `--bin`**。
+
+## 环境与命令
 
 | 组件 | 路径 / 状态 |
 | :--- | :--- |
-| rustc / cargo | `D:\Computer_Language\Rust\.cargo\bin\`，版本 **1.95.0** |
+| rustc / cargo | `D:\Computer_Language\Rust\.cargo\bin\`，版本 **1.95.0**（edition 2024） |
 | python | `D:\Computer_Language\python\python.exe` |
 | git | `D:\Computer_Language\mingw64\usr\bin\git.exe` |
-| MSYS2 | `D:\Computer_Language\mingw64\`（含 mingw64 / ucrt64 / clang64 环境，自带 bash、gcc、make） |
+| MSYS2 | `D:\Computer_Language\mingw64\`（自带 bash、gcc、make） |
 
-**注意：Rust 不在 Git Bash 的 PATH 里**，在 bash 中直接 `cargo build` 会 command not found。用绝对路径调用，或先执行：
-
-```bash
-export PATH="/d/Computer_Language/Rust/.cargo/bin:$PATH"
-```
-
-Shell 是 Windows 上的 **Git Bash（MSYS2）**，不是 cmd/PowerShell：用 `/c/...` 风格路径，`where` 而不是 `which`。
-
-**查工具、查路径、查版本，一律直接问用户**，不要自己用 `where` / `ls` / 遍历 PATH 去探测（用户全局偏好，且之前误判过一次）。
-
-## 当前代码结构
-
-自研 shell 内核是最顶端的一层（`src/main.rs` 的 `mod` 声明），数据流是 **读行 → lex → parse → dispatch**：
-
-```
-main.rs   REPL 循环 + Shell{ cwd, prev } 状态 + 命令分派
-  ├─ lexer.rs    &str → Vec<Token>（Word / Pipe / RedirectOut / Append / RedirectIn）
-  ├─ parser.rs   Vec<Token> → Pipeline{ Vec<Command{ program, args }> }
-  └─ builtin.rs  pwd / cd（含 cd -、跨盘符）/ exit / clear / ls
-```
-
-几个理解代码时必须知道的设计点：
-
-- **`Shell` 是可变状态，`ShellSnapshot` 是只读快照。** `dispatch` 拿 `&mut Shell`（cd 要改 cwd），其余执行路径应拿快照。`main.rs` 里的 `run_command` / `run_builtin` 目前是 `todo!()` 桩函数，代表着向"统一 stdin/stdout 重定向"演进的中间状态——真正在用的是 `builtin::dispatch` + `run_external`。
-- **词法层已经能产出 `RedirectOut` / `Append` / `RedirectIn`，但 parser 会直接报"暂不支持重定向"**。加重定向支持时，改动落在 `parser.rs`（结构体要扩字段）和 `builtin::dispatch` 的输出路径两端，不是 lexer。
-- **管道在词法/语法层已被解析成多个 `Command`，但 `main` 目前对 `>1` 个命令直接打印"暂不支持管道"。**
-- **外部命令用 `spawn` + `wait`，而不是 `output()`**：输出直接透传到父终端，shell 本身的屏幕输出由 `print!` 直接写 stdout。这意味着当前版本还没有字节流截获，**VT 渲染和"读取屏幕网格"都要等 PTY 层建立后才能做**。
-- `cd` 的路径处理（`normalize` / `resolve_cd` / `commit_cd`）刻意手写而非用 `canonicalize`：`normalize` 保留相对 `..`、正确处理 Windows 盘符与 UNC 前缀，且**不要求目标已存在**（因为 `cd -` 的目标可能被删）。改动这块务必跑 `tests/unit/builtin.rs` 里的 Windows 用例。
-
-### 测试布局（局部，容易找错）
-
-单元测试**不写在模块内部**，而是放在 `tests/unit/*.rs`，再由各模块用 `#[path = "../tests/unit/xxx.rs"] mod tests;` 挂回 `#[cfg(test)]`。所以 `src/lexer.rs` 末尾没有测试代码，测试在 `tests/unit/lexer.rs`。注意 `tests/clear.rs` 是**集成测试**（走 `CARGO_BIN_EXE_kria-terminal` 启动子进程），与 `tests/unit/` 平行，不参与单元测试模块挂载。
-
-**已知基线问题：`tests/clear.rs` 当前失败。** 它把 `current_dir` 设为编译机的源码目录，`cargo test` 的工作目录与之相同，在 `spawn` 时直接 `NotFound`（不是断言失败）。这是环境问题不是逻辑问题，改动前先确认它在当前机器上是否仍失败，别误判成回归。
-
-## 核心架构设计（务必遵循）
-
-这个终端与普通终端模拟器的根本区别在于：**它有两个完全独立的执行通道**，而不是把所有输入都交给 shell 解析。
-
-```
-┌─────────────────────────────────────────────────┐
-│                终端应用                           │
-│                                                  │
-│  ┌──────────────┐        ┌──────────────────┐   │
-│  │ 交互式 PTY 通道 │        │ 程序化执行通道     │   │
-│  │ (用户敲命令)   │        │ (AI 调工具)       │   │
-│  │              │        │                  │   │
-│  │ PTY 字节流 I/O │        │ std::process::   │   │
-│  │ VT 解析渲染    │        │ Command          │   │
-│  └──────────────┘        │ 结构化 Output     │   │
-│         │                └──────────────────┘   │
-│         ▼                        │               │
-│   屏幕网格 / 用户                ▼               │
-│                          { exit_code,            │
-│                            stdout, stderr }      │
-│                          喂给 AI API             │
-└─────────────────────────────────────────────────┘
-```
-
-### 通道一：交互式 PTY
-
-- 用户输入的普通命令走 PTY，与真实 shell 交互。
-- 字节流需要自己做 **VT 序列解析**（ANSI 转义、光标移动、擦除、SGR 颜色等）并渲染到屏幕网格（screen grid）。
-- 这层是给人看的，保留回显、颜色、交互式程序（vim、ssh、进度条）的行为。
-- **当前实现还不是通道一**：没有 PTY，`read_line` 直接读 stdin，外部命令靠 `spawn` 继承父进程终端。PTY 层对接 **ConPTY**（Windows 10 1809+ 的伪控制台 API），第一版先用封装好的 crate 跑通，之后再考虑用 `windows-sys` 直接调 API 替换。
-
-### 通道二：程序化执行（AI 工具）
-
-- AI 的工具调用**绝不经过 shell 字符串拼接**，直接 `program + args + cwd`。
-- 通过 `std::process::Command` 执行，显式指定 `current_dir`。
-- 返回结构化的 `{ success, exit_code, stdout, stderr }`，**stdout 与 stderr 绝不合并**（`2>&1` 会毁掉 AI 对错误的理解）。
-- 环境变量：`NO_COLOR=1`（去掉 ANSI 颜色码，避免污染 AI 上下文）、`LANG=C.UTF-8`（稳定输出编码）。
-
-### `ToolRunner` 的职责（项目核心）
-
-笔记中已有 `run_tool` / `ToolRunner` 的完整草稿，是**程序化执行通道的唯一下层入口**。要点：
-
-1. **路径解析 `resolve_program`**——解决"找不到 `./ft.exe`"这类问题：
-   - 绝对路径 → 直接用；
-   - 含 `/` 或 `\` 的显式相对路径 → `cwd.join(p)`，存在即返回；
-   - 裸名字 → 依次查 `cwd` → 配置的额外搜索目录 `search_paths` → 系统 `PATH`；
-   - Windows 上裸名字自动补 `.exe`。
-   - 可执行文件所在位置应作为**配置**（`search_paths`），而不是把 `./` 编码进命令字符串。
-2. **显式工作目录**——`cwd` 参数必传或使用配置的 `default_cwd`，绝不依赖进程当前目录。
-3. 后续还要加上：**超时**、**输出截断**（防 AI 上下文爆炸）、**并发限制**、**危险命令分级**（safe / dangerous / destructive，`rm -rf` 之类强制人工确认）。
-
-### AI 工具调用协议
-
-AI 返回结构化参数，而不是 shell 字符串：
-
-```json
-{ "program": "make", "args": [], "cwd": "/project" }
-```
-
-ToolRunner 执行后**原样结构化**回传：
-
-```json
-{ "success": false, "exit_code": 2, "stdout": "", "stderr": "src/main.c:12:5: error: 'foo' undeclared" }
-```
-
-AI 根据上一步的 `success`/`exit_code` 自己决定下一步——`&&` 短路语义由 AI 侧承担，不再存在于 shell 字符串里。
-
-### 两种输入模式（UI 设计）
-
-1. **普通模式**：输入直接进 PTY，给人用。
-2. **AI 模式**：`?` 或 `Ctrl+K` 触发，输入自然语言/斜杠命令，终端把**最近的命令历史 + 结构化结果**打包成上下文发给 AI；AI 的工具调用走 ToolRunner 通道，结果既回给 AI 也显示在屏幕上。
-
-AI 发起的命令在屏幕上回显一份，但用**不同颜色标注为"AI 执行"**，执行本身走结构化通道。
-
-## 可借鉴的开源设计（只借鉴思路，不把它们当作依赖）
-
-| 项目 | 值得移植的思路 |
-| :--- | :--- |
-| `cleat` | 在生成的 shell 中注入 **OSC 133** 语义标记，把 PTY 字节流切分为 `{ stdout, exit_code, completed }`，并保持 `cd`/`export` 跨命令的会话状态 |
-| `vterm-rs` | **`screen_read` / `wait_until`**：让 AI 读取屏幕网格状态（可见 `vim`、进度条的真实渲染），而非只看 stdout；**原子批处理**减少往返 |
-| `agentic-terminal` | **文件夹感知**：AI 工具调用默认在会话当前工作目录执行，`cd` 是粘性的；敏感命令分级 |
-| `TerminAI` | 意图 → 计划 → 批准 → 执行 → 审计日志；能处理 `sudo`/`ssh`/`vim` 交互式会话 |
-
-## 常用命令
-
-项目根目录下（bash 里需先 `export PATH="/d/Computer_Language/Rust/.cargo/bin:$PATH"`）：
+**Rust 不在 Git Bash 的 PATH 里**，bash 里先 `export PATH="/d/Computer_Language/Rust/.cargo/bin:$PATH"` 或用绝对路径。Shell 是 Git Bash（MSYS2）：`/c/...` 路径。**查工具、查路径、查版本一律直接问用户**，不要用 `where`/`ls`/遍历 PATH 探测。
 
 ```bash
 cargo build                       # 构建
-cargo run                         # 运行（交互式 REPL，Ctrl+D / exit 退出）
-cargo test                        # 全部测试
-cargo test <test_name>            # 只跑名字匹配的子集（bin 测试目标）
-cargo test --test clear           # 只跑集成测试 clear
-cargo clippy                      # lint
-cargo fmt                         # 格式化
+cargo run                         # 交互式 REPL（Ctrl+D / exit 退出）
+cargo test                        # 全部测试（当前 2 个 path 测试）
+cargo test <子串>                 # 按测试名过滤，如 cargo test path
+cargo clippy
+cargo fmt
 ```
 
-> 这个 crate 是 **bin-only**（没有 `src/lib.rs`），`tests/unit/*.rs` 是被 `#[path]` 挂进 bin 测试目标的模块，所以单测过滤直接 `cargo test <子串>`；**不要用 `--lib`**，当前会报没有 lib 目标。
+快速验证（stdin 喂命令）：`printf 'fs.list\n' | ./target/debug/kria-terminal.exe`
 
-快速手动验证外部命令通道（stdin 喂命令）：
-
-```bash
-printf 'pwd\necho hi\n' | ./target/debug/kria-terminal.exe
-```
-
-## 命名规范（Kria 项目约定，笔记 Kria-16 确定）
+## 命名规范（Kria-16）
 
 | 代码元素 | 命名方式 | 示例 |
 | :--- | :--- | :--- |
-| 结构体 / 枚举 / 类 / Trait / 类型别名 / 枚举成员 / 泛型 | PascalCase | `UserInfo`、`NetworkState`、`Connected` |
+| 结构体 / 枚举 / Trait / 类型别名 / 枚举成员 / 泛型 | PascalCase | `UserInfo`、`NetworkState`、`Connected` |
 | 函数 / 方法 / 变量 / 参数 / 字段 / 模块 | snake_case | `calculate_max`、`user_name` |
 | 常量 | SCREAMING_SNAKE_CASE | `MAX_BUFFER_SIZE` |
 
-缩写统一按单词处理：`HttpRequest`、`JsonParser`、`TcpServer`。
+缩写按单词处理：`HttpRequest`、`JsonParser`、`TcpServer`。
 
 ## 协作方式（重要）
 
@@ -178,6 +194,4 @@ printf 'pwd\necho hi\n' | ./target/debug/kria-terminal.exe
 - 每次只推进一小步（一个模块 / 一个函数 / 一个技术决策），讲清动机与替代方案，再让他动手或确认。
 - 每步结束用提问验收：让他不看代码复述这一步。复述不出来就停下补，而不是继续往下堆。
 - 技术权衡摆成 pros & cons 表格，让他自己拍板。
-- 所有回复与代码注释使用**简体中文**（用户全局偏好）。
-- 注释只在"为什么"不明显时写，不要写解释代码在做什么的水分注释。
-- Rust 中 `unsafe`（如 Win32 API 调用）用一行中文注明约束原因。
+- 所有回复与代码注释用**简体中文**；注释只在"为什么"不明显时写；Rust `unsafe` 用一行中文注明约束原因。
