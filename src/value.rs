@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use serde_json::{Map, Value as Json};
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Null,
@@ -7,6 +9,46 @@ pub enum Value {
     Int(i64),
     Str(String),
     Record(BTreeMap<String, Value>),
+}
+
+impl Value {
+    pub fn to_json(&self) -> Json {
+        match self {
+            Value::Null => Json::Null,
+            Value::Bool(b) => Json::Bool(*b),
+            Value::Int(n) => Json::from(*n),
+            Value::Str(s) => Json::String(s.clone()),
+            Value::Record(f) => {
+                let mut map = Map::new();
+                for (k, v) in f {
+                    map.insert(k.clone(), v.to_json());
+                }
+                Json::Object(map)
+            }
+        }
+    }
+
+    pub fn from_json(v: &Json) -> Self {
+        match v {
+            Json::Null => Value::Null,
+            Json::Bool(b) => Value::Bool(*b),
+            Json::Number(n) => {
+                Value::Int(n.as_i64().unwrap_or_else(|| n.as_f64().unwrap_or(0.0) as i64))
+            }
+            Json::String(s) => Value::Str(s.clone()),
+            Json::Array(arr) => Value::Record(
+                arr.iter()
+                    .enumerate()
+                    .map(|(i, item)| (i.to_string(), Value::from_json(item)))
+                    .collect(),
+            ),
+            Json::Object(obj) => Value::Record(
+                obj.iter()
+                    .map(|(k, v)| (k.clone(), Value::from_json(v)))
+                    .collect(),
+            ),
+        }
+    }
 }
 
 /// 管道里的惰性流：每次 next() 才产出一个对象

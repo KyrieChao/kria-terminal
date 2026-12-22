@@ -117,7 +117,8 @@ fs.list "."
 - `take <n>` 短路：凑够 n 个就不再拉后面的（`fs.list | filter | take 5` 不会遍历完整目录）
 - **障碍算子**（`sort-by`、`count`，未来的 `group-by`）必须收齐全量，内部 collect 后再继续
 - `let` 绑定是 eager 边界：变量存的是 List（值语义，可重复使用）；流只在管道内部存在
-- 流中 item 是 `Result<Value, Error>`；程序性错误（如字段不存在）中止
+- 流中 item 是 `Result<Value, Error>`；程序性错误（如字段不存在、类型不匹配）中止：产出该错误后流停止，不再处理后续条目
+- 渲染模式以最后产出数据的阶段为准：`stat` 之后又接 `fs.list`/`pwd`/`cd` 会回到 `Name`
 - 输出时机：人侧可边消费边渲染（或收齐后画表格）；AI 侧 collect 成 JSON 数组
 - 惰性流天然单遍，**不需要谓词下推**（「先造全量 List 再 filter」的模型已废弃）
 
