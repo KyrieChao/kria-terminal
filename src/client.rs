@@ -165,25 +165,8 @@ fn print_exec_result(resp: &Response) {
     }
     match mode {
         "Name" => {
-            let names: Vec<String> = items
-                .iter()
-                .map(|v| {
-                    // 字符串结果（如 pwd）或 record 的 name
-                    if let Some(s) = v.as_str() {
-                        s.to_string()
-                    } else if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
-                        if v.get("type").and_then(|t| t.as_str()) == Some("Dir") {
-                            format!("{name}/")
-                        } else {
-                            name.to_string()
-                        }
-                    } else {
-                        v.to_string()
-                    }
-                })
-                .collect();
-            if !names.is_empty() {
-                println!("{}", names.join("  "));
+            for line in name_mode_lines(&items) {
+                println!("{line}");
             }
         }
         _ => {
@@ -194,53 +177,141 @@ fn print_exec_result(resp: &Response) {
     }
 }
 
+/// Name 模式的输出行，与本地 `render::render_stream` 保持一致：
+/// fs.entry 名字横向攒成一行；普通 Record（如 pick 结果）是字段块；
+/// 标量（如 `get .name` 的结果）每项一行，不能和名字混在一行。
+fn name_mode_lines(items: &[serde_json::Value]) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    for v in items {
+        if v.is_object() && is_fs_entry_json(v) {
+            names.push(fs_entry_label_json(v));
+        } else if v.is_object() {
+            flush_names_json(&mut names, &mut lines);
+            lines.push(format_item(v, "Fields"));
+        } else {
+            flush_names_json(&mut names, &mut lines);
+            lines.push(scalar_text_json(v));
+        }
+    }
+    flush_names_json(&mut names, &mut lines);
+    lines
+}
+
 fn format_item(item: &serde_json::Value, mode: &str) -> String {
+    // 标量（Int/Bool/Null/Str 等）在任意模式下都按人类可读文本单独输出
+    if !item.is_object() {
+        return scalar_text_json(item);
+    }
     match mode {
         "Detail" => {
-            let mode_s = item.get("mode").and_then(|v| v.as_str()).unwrap_or("-");
-            let size = item.get("size").and_then(|v| v.as_i64()).unwrap_or(-1);
+            let mode_s = item_mode_string(item);
+            // 与本地 render::detail_line 对齐：缺失的 size 显示 - 而不是 -1
+            let size = item
+                .get("size")
+                .and_then(|v| v.as_i64())
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "-".to_string());
             let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("-");
             let modified = item
                 .get("modified")
                 .and_then(|v| v.as_i64())
-                .map(|s| crate::fs_cmd::format_time(s))
+                .map(crate::fs_cmd::format_time)
                 .unwrap_or_else(|| "-".into());
             format!("{mode_s} {size:>10} {modified} {name}")
         }
-        "Fields" => {
-            const ORDER: [&str; 11] = [
-                "path",
-                "relative_path",
-                "name",
-                "type",
-                "size",
-                "mode",
-                "modified",
-                "accessed",
-                "created",
-                "readonly",
-                "symlink_target",
-            ];
-            let mut lines = Vec::new();
-            for key in ORDER {
-                let Some(v) = item.get(key) else { continue };
-                let shown = match (key, v) {
-                    (k, serde_json::Value::Number(n))
-                        if matches!(k, "modified" | "accessed" | "created") =>
-                    {
-                        n.as_i64()
-                            .map(crate::fs_cmd::format_time)
-                            .unwrap_or_else(|| "-".into())
-                    }
-                    (_, serde_json::Value::Null) => "-".to_string(),
-                    (_, serde_json::Value::String(s)) => s.clone(),
-                    (_, other) => other.to_string(),
-                };
-                lines.push(format!("{key:<14} {shown}"));
-            }
-            lines.join("\n")
-        }
+        "Fields" => fields_block_json(item),
         _ => item.to_string(),
+    }
+}
+
+/// 与本地 render::fields_block 同样的字段顺序；不认识的字段按原有（字典）序追加
+const CLIENT_FIELD_ORDER: [&str; 11] = [
+    "type_tag",
+    "path",
+    "relative_path",
+    "name",
+    "type",
+    "size",
+    "mode",
+    "modified",
+    "accessed",
+    "created",
+    "symlink_target",
+];
+
+fn fields_block_json(item: &serde_json::Value) -> String {
+    let Some(obj) = item.as_object() else {
+        return scalar_text_json(item);
+    };
+    let mut keys: Vec<&String> = obj.keys().collect();
+    keys.sort_by_key(|k| {
+        CLIENT_FIELD_ORDER
+            .iter()
+            .position(|known| known == &k.as_str())
+            .unwrap_or(CLIENT_FIELD_ORDER.len())
+    });
+    let mut lines = Vec::new();
+    for key in keys {
+        let Some(v) = obj.get(key) else { continue };
+        let shown = match (key.as_str(), v) {
+            ("mode", _) => item_mode_string(item),
+            ("modified" | "accessed" | "created", serde_json::Value::Number(n)) => n
+                .as_i64()
+                .map(crate::fs_cmd::format_time)
+                .unwrap_or_else(|| "-".into()),
+            (_, serde_json::Value::Null) => "-".to_string(),
+            (_, serde_json::Value::String(s)) => s.clone(),
+            (_, other) => other.to_string(),
+        };
+        lines.push(format!("{key:<14} {shown}"));
+    }
+    lines.join("\n")
+}
+
+fn is_fs_entry_json(v: &serde_json::Value) -> bool {
+    v.get("type_tag").and_then(|t| t.as_str()) == Some(crate::fs_cmd::FS_ENTRY_TAG)
+}
+
+/// fs.entry 的 Name 模式文本：目录加 / 后缀
+fn fs_entry_label_json(v: &serde_json::Value) -> String {
+    let name = v.get("name").and_then(|n| n.as_str()).unwrap_or("-");
+    if v.get("type").and_then(|t| t.as_str()) == Some("Dir") {
+        format!("{name}/")
+    } else {
+        name.to_string()
+    }
+}
+
+fn flush_names_json(names: &mut Vec<String>, lines: &mut Vec<String>) {
+    if !names.is_empty() {
+        lines.push(names.join("  "));
+        names.clear();
+    }
+}
+
+/// 标量（以及非对象的意外值）的人类可读文本，与本地 render 的标量输出一致
+fn scalar_text_json(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Null => "null".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Agent 响应里的 mode 是八进制权限位整数（如 666），人侧展示时渲染回 rwx 串
+fn item_mode_string(item: &serde_json::Value) -> String {
+    match item.get("mode") {
+        Some(serde_json::Value::Number(n)) => {
+            let bits = n.as_i64().unwrap_or(0);
+            let tp = item
+                .get("type")
+                .and_then(|t| t.as_str())
+                .unwrap_or("");
+            crate::fs_cmd::mode_string(bits, tp)
+        }
+        Some(serde_json::Value::String(s)) => s.clone(),
+        _ => "-".to_string(),
     }
 }
 
@@ -360,5 +431,68 @@ fn handle_agent_request(line: &str, default_session: Option<&str>) -> String {
         crate::protocol::Request::Exec { session: None, .. } => {
             Response::err("exec 需要 session 字段").to_line()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn fields_block_json_includes_type_tag_and_generic_keys() {
+        let entry = json!({
+            "type_tag": "fs.entry",
+            "name": "a.txt",
+            "size": 3,
+            "type": "File",
+            "mode": 438,
+            "modified": 0
+        });
+        let text = format_item(&entry, "Fields");
+        assert!(text.lines().any(|l| l.starts_with("type_tag") && l.ends_with("fs.entry")));
+
+        let picked = json!({"name": "a.txt", "owner": "dell"});
+        let text = format_item(&picked, "Fields");
+        assert!(text.lines().any(|l| l.starts_with("name") && l.ends_with("a.txt")));
+        assert!(text.lines().any(|l| l.starts_with("owner") && l.ends_with("dell")));
+    }
+
+    #[test]
+    fn format_item_prints_scalars_plainly() {
+        assert_eq!(format_item(&json!(24), "Fields"), "24");
+        assert_eq!(format_item(&json!("abc"), "Name"), "abc");
+        assert_eq!(format_item(&json!(null), "Detail"), "null");
+    }
+
+    #[test]
+    fn detail_format_uses_dash_for_missing_size_and_modified_like_local() {
+        // 与本地 render::detail_line 对齐：pick 后的行可能没有 size / modified，显示 - 而不是 -1 或纪元时间
+        let picked = json!({"name": "a", "type": "File"});
+        assert_eq!(format_item(&picked, "Detail"), format!("- {:>10} - a", "-"));
+    }
+
+    #[test]
+    fn name_mode_lines_mirror_local_renderer() {
+        let entry = |name: &str| json!({"type_tag": "fs.entry", "name": name, "type": "File"});
+        let dir = json!({"type_tag": "fs.entry", "name": "sub", "type": "Dir"});
+        assert_eq!(name_mode_lines(&[entry("a.rs"), dir]), vec!["a.rs  sub/"]);
+
+        // get .name 的标量每项一行，与本地 render_stream 一致（不能拼成同一行）
+        assert_eq!(
+            name_mode_lines(&[json!("a.rs"), json!("b.rs")]),
+            vec!["a.rs", "b.rs"]
+        );
+
+        // 普通 Record 走字段块；遇到它或标量前先把已攒的名字冲刷出去，保持流顺序
+        let lines = name_mode_lines(&[
+            entry("a.rs"),
+            json!({"name": "picked", "size": 2}),
+            json!(24),
+        ]);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "a.rs");
+        assert!(lines[1].contains("picked") && lines[1].contains("2"));
+        assert_eq!(lines[2], "24");
     }
 }

@@ -112,17 +112,14 @@ fn exec_in_session(id: &str, input: &str, session: &Arc<Mutex<Session>>) -> Resp
     for item in stream {
         match item {
             Ok(v) => items.push(v),
-            Err(e) => errors.push(e),
+            Err(e) => errors.push(e.message),
         }
     }
-    guard.record_result(items.clone());
-
     Response::ok(json!({
         "session": id,
         "mode": format!("{mode:?}"),
         "items": values_to_json(items),
         "errors": errors,
         "cwd": std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default(),
-        "last_results": guard.last_results.iter().map(|v| v.to_json()).collect::<Vec<_>>(),
     }))
 }

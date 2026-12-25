@@ -1,5 +1,6 @@
 /// 判断 token 是否"像路径"：用于把 Arg::Path 和普通 Arg::Word 分开
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // Posix / Windows / Auto 供测试与后续调用方使用；当前生产路径只走 Any
 pub enum PathStyle {
     Auto,
     Posix,

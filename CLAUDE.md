@@ -42,7 +42,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 之前"双通道"理解（人走 PTY→真 shell，AI 走 ToolRunner→起子进程）**已废弃**。新理解是"两个入口、一个引擎、对象流"；外部交互式程序走独立的 P1 模式。
 
-## 设计决策（2026-12 定案，尚未落到代码）
+## 设计决策（2026-12 定案；已落地部分见「当前代码结构」）
 
 ### 标识符原则：不靠上下文猜
 
@@ -103,7 +103,7 @@ fs.list "."
 | **外部出口** | — | `run <program> <args...>`（External Batch，返回 `command.result`） | — |
 | **变量** | `let`、`vars list/get/clear` | | — |
 
-`fs.entry` 字段：`name`、`path`（绝对路径）、`relative_path`（相对项目根；根探测优先级：`.kria_terminal.toml` 显式文件 → `.git`/`Cargo.toml`/`package.json` 等标记 → cwd 回退）、`size`、`type`（`File`/`Dir`/`Symlink`）、`mode`、`modified`、`accessed`、`created`、`readonly`、`symlink_target`（时间字段缺省/非链接/跨盘符为 `Null`；`fs.stat` 与 `fs.list` 都不跟随符号链接）。
+`fs.entry` 字段：`type_tag`（固定 `"fs.entry"`）、`name`、`path`（绝对路径）、`relative_path`（相对项目根；根探测优先级：`.kria_terminal.toml` 显式文件 → `.git`/`Cargo.toml`/`package.json` 等标记 → cwd 回退）、`size`、`type`（`File`/`Dir`/`Symlink`）、`mode`（权限位 `Int`，八进制权限值在 JSON 里表现为十进制）、`modified`、`accessed`、`created`、`symlink_target`（时间字段缺省/非链接/跨盘符为 `Null`；`fs.stat` 与 `fs.list` 都不跟随符号链接）。
 `process.info`：`pid`、`ppid`、`name`、`cmdline`、`state`、`mem_bytes`、`cpu_percent`；`net.port`：`protocol`、`local_addr`、`local_port`、`state`、`pid`；`text.match`：`path`、`line_no`、`line`；`command.result`：`program`、`args`、`exit_code`、`success`、`stdout`、`stderr`、`duration_ms`。
 
 **sys.* 只读与写分离**：查询类（`sys.info`/`sys.memory`/`sys.disk`/...）安全、AI 可自由调；控制类（`shutdown`/`reboot`/`hostname`/`service`/`mount`/`set-time`）一律 `dangerous`/`destructive`，必须人工确认。
@@ -130,31 +130,69 @@ fs.list "."
 - 中间对象在管道里靠引用传递，**不经过文本序列化**。
 - 外部重型工具（`git`/`cargo`/`docker`）走库/API 而非 CLI 是长期方向；第一版统一走 External Batch。ssh 远端对象流需远端部署同一 runtime，属于后续专项。
 
-## 当前代码结构（对象流原型）
+## 当前代码结构（对象流原型 + 会话 / Agent 入口）
 
-旧文本 shell 与 GUI/VT/PTY 模块已删除（旧提交在 git 历史）；现在是最小的对象流原型：
+旧文本 shell 与 GUI/VT/PTY 模块已删除（旧提交在 git 历史）；现在分两层：**共享执行引擎**（管道解析 + 执行，人与 Agent 共用）和**会话 / 进程间通信层**（常驻 daemon + 客户端入口）。
+
+### 共享执行引擎（文本命令入口）
 
 ```
-main.rs      REPL 循环（读行 → parse → run_pipeline），`exit` 退出；只做模块接线
-  ├─ syntax.rs   Stage / Arg{Word,Path,Quoted,Block} + split_stages / tokenize / parse
-  ├─ path.rs     is_path_like 跨平台路径形态识别（PathStyle::{Auto,Posix,Windows,Any}）
-  ├─ value.rs    Value{Null,Bool,Int,Str,Record} + Stream + CmpOp + compare（Null 比较语义）
-  ├─ expr.rs     Expr / ETok / lex_expr / ExprParser / parse_expr / eval（filter/stat 条件）
-  ├─ context.rs  Context{project_root}（discover / cd）、find_project_root、relative_under、home_dir
-  ├─ fs_cmd.rs   fs.list / fs.stat → Stream；metadata_to_record；mode_string；format_time（本地时区）
-  ├─ ops.rs      filter_stream（惰性过滤适配器）
-  ├─ pipeline.rs run_pipeline：分派 fs.list / fs.stat / filter / stat / cd，串流并选渲染模式
-  └─ render.rs   RenderMode{Name,Detail,Fields} + render_stream / detail_line / fields_block
+syntax.rs     Stage / Arg{Word,Path,Quoted,Block} + split_stages / tokenize / parse
+path.rs       is_path_like 跨平台路径形态识别（PathStyle::{Auto,Posix,Windows,Any}）
+value.rs      Value{Null,Bool,Int,Str,Record} + Stream + StreamError{message,fatal} + CmpOp + compare（Null 比较语义）+ to_json
+expr.rs       Expr / ETok / lex_expr / ExprParser / parse_expr / eval（filter/stat 条件）
+              + parse_field_path（`.a.b` 参数解析）+ get_path（嵌套取值）；裸字段报错
+context.rs    Context{project_root}（discover / cd）、find_project_root、relative_under、home_dir
+fs_cmd.rs     fs.list / fs.stat → Stream；metadata_to_record；mode_string；format_time（本地时区）
+ops.rs        filter_stream / take_stream（惰性适配器）/ count_stream / pick_stream /
+              get_stream / sort_by_stream（障碍算子）；错误语义见模块头注释
+pipeline.rs   execute_pipeline（返回惰性 Stream，不碰渲染/ stdout）+ scan_render_mode + run_pipeline（execute + render 的薄壳）
+render.rs     RenderMode{Name,Detail,Fields} + render_stream / detail_line / fields_block
 ```
 
-已实现命令：`fs.list [path]`（默认 `.`）、`fs.stat <path...>`、`cd [path]`、`filter { 条件 }`、`stat [{ 条件 }]`（`ls -l` 风格详情视图）、`exit`。
-`fs.entry` 字段：`name`、`path`（绝对路径）、`relative_path`（相对项目根；根探测优先级：`.kria_terminal.toml` 显式文件 → `.git`/`Cargo.toml`/`package.json` 等标记 → cwd 回退）、`size`、`type`（`File`/`Dir`/`Symlink`）、`mode`、`modified`、`accessed`、`created`、`readonly`、`symlink_target`（时间字段缺省/非链接/跨盘符为 `Null`；`fs.stat` 与 `fs.list` 都不跟随符号链接）。
+### 会话与 Agent 入口（与人类入口共用同一执行引擎）
 
+```
+main.rs       CLI 分派：--new / --list / --attach / --agent / --free / --query；无参数走本地 REPL（不经 daemon）
+session.rs    SessionMeta（id/label/tags/project_root/pid/endpoint）、注册表 ~/.kria/sessions/<id>.json
+              （KRIA_SESSION_DIR 可覆盖）、Session{Context}、new_id
+protocol.rs   Request{List/Exec/Attach/Free} / Response{ok,data,error} JSON Lines 协议、endpoint_for、
+              values_to_json
+ipc.rs        本地 IPC：Windows 命名管道 / Unix socket，按行分隔 JSON，服务端每个连接一个线程
+daemon.rs     daemon::run_session：创建会话、写元数据、监听 IPC；exec_in_session 调 syntax::parse +
+              execute_pipeline（与人类入口同一函数）并收集 items/errors
+client.rs     --list（存活探测并清理死会话）、--attach（交互式 REPL，转发 Exec）、--agent（JSON Lines 循环）、
+              --free（终止 daemon + 删元数据）；print_exec_result 做客户端侧渲染
+```
+
+**架构要点**：`exec_in_session` 与本地 REPL 都走 `syntax::parse` → `pipeline::execute_pipeline`，这是“两个入口、一个引擎”的落地方式；`execute_pipeline` 只负责分派与串流、返回 `Stream`，渲染与 stdout 在 `pipeline::run_pipeline` / `render_stream`；客户端 `client.rs` 的 `print_exec_result` 是从 JSON 重新还原 Name/Detail/Fields 渲染（daemon 返回 JSON，不返回预渲染文本）。daemon 返回的 `cwd` 目前取 `std::env::current_dir()`（进程级），而 `cd` 在 `Context::cd` 里也是 `set_current_dir`，两者一致但意味着会话 cwd 是进程全局的。
+
+已实现命令与算子：`fs.list [path]`（默认 `.`）、`fs.stat <path...>`、`cd [path]`、`pwd`、`filter { 条件 }`、`stat [{ 条件 }]`（`ls -l` 风格详情视图）、`take <n>`、`count`、`pick .f1 .f2 ...`、`get .field`、`sort-by .field [--desc]`、`exit`。
+`fs.entry` 字段：`type_tag`（固定 `"fs.entry"`，领域对象标签）、`name`、`path`（绝对路径）、`relative_path`（相对项目根；根探测优先级：`.kria_terminal.toml` 显式文件 → `.git`/`Cargo.toml`/`package.json` 等标记 → cwd 回退）、`size`、`type`（`File`/`Dir`/`Symlink`）、`mode`（权限位 `Int`，八进制权限值在 JSON 里表现为十进制）、`modified`、`accessed`、`created`、`symlink_target`（时间字段缺省/非链接/跨盘符为 `Null`；`fs.stat` 与 `fs.list` 都不跟随符号链接）。`readonly` 已删除——可由 `mode` 推出。人侧渲染把 `mode` 位转回 rwx 串。
+
+**算子语义（已实现）**：字段引用强制 `.field` 并支持 `.a.b`；`pick` 产出只含所选字段的普通 Record（不自动保留 `type_tag`，显式选 `.type_tag` 时照常保留）；`count` 产出 `Int`；`get` 逐项取字段值；`take` 凑够 n 项即短路；`count` / `sort-by` 收齐上游，`sort-by` 稳定排序且升序 `Null` 最前、降序最后，非空键必须同类型（Int / Str / Bool）。
+
+**错误语义（已实现）**：`StreamError { message, fatal }` 区分两类错误。源项 I/O 错误是项错误（`item`，产出 Err 后继续，如 `fs.stat` 个别路径失败）；算子求值错误是程序错误（`fatal`，产出 Err 后停流，不产出排序/投影的半截结果）；上游 Err 原样透传并保留类别，下游遇 `fatal` 也停止拉取；障碍算子转发途中项错误，遇 `fatal` 只转发错误、不产出计数/排序结果；`take` 按流项计数（Err 也占名额）。
+
+### 会话与 Agent 运行时约定
+
+- 会话元数据注册表：`~/.kria/sessions/<id>.json`（`KRIA_SESSION_DIR` 覆盖），daemon 启动写入、`--free` 或退出时删除。会话 id 形如 `s-<pid>-<时间戳低位>`。
+- IPC endpoint：Windows 命名管道 `\\.\pipe\kria-terminal-<id>`；Unix `/tmp/kria-terminal-<id>.sock`。协议是每行一条 JSON（`Request` / `Response`）。
+- Agent 入口是 `--agent` 的 JSON Lines：stdin 逐行读请求、stdout 逐行写响应；`--agent --session <id>` 绑定默认会话，`exec` 可省略 `session`。`list` / `attach` / `free` 由客户端直接处理（读注册表或直连 daemon），`exec` 由客户端转发给会话 daemon。
+- `exec` 响应字段：`ok`、`data.session`、`data.mode`（Name/Detail/Fields）、`data.items`、`data.errors`、`data.cwd`。
+- `--list` / `list` 会做存活探测：连不上 endpoint 的会话自动清理残留注册文件；`--free` 存活则终止 pid（Windows `taskkill` / Unix `kill`）再删元数据。
+- 本地 REPL（无参数）不经过 daemon，`Context::discover` 在本地完成；`--attach` 的 REPL 走 daemon。
 
 ### 测试布局
 
-- 单元测试写在**模块内部**（`#[cfg(test)] mod tests`），当前只有 `src/path.rs` 的 2 个测试；旧的 `tests/unit/*` 与 `tests/clear.rs` 已随老 shell 一起删除。
+- 单元测试写在**模块内部**（`#[cfg(test)] mod tests`）：`path.rs`（路径形态）、`expr.rs`（字段规则/嵌套求值）、`ops.rs`（算子的惰性与错误语义）、`pipeline.rs`（分派、渲染模式、临时目录端到端）、`render.rs`、`client.rs`（字段块格式化）。测试专用工具在 `src/test_support.rs`（`#[cfg(test)]`）。会话 / IPC / daemon 侧目前没有自动化测试。
 - crate 是 **bin-only**（无 `src/lib.rs`），测试过滤直接 `cargo test <子串>`，**不要用 `--lib` / `--bin`**。
+
+### 参考文档
+
+- `README.md`：当前已实现功能、命令表、会话与 Agent 入口的 CLI 用法与响应字段。
+- `docs/commands.md`：完整命令面（P0/P1/P2 与各领域对象字段）规划，CLAUDE.md 的命令面表格是它的摘要。
+- `docs/test-cases.md`：会话/Agent/IPC 相关的手工测试用例。
 
 ## 环境与命令
 
@@ -170,7 +208,7 @@ main.rs      REPL 循环（读行 → parse → run_pipeline），`exit` 退出�
 ```bash
 cargo build                       # 构建
 cargo run                         # 交互式 REPL（Ctrl+D / exit 退出）
-cargo test                        # 全部测试（当前 2 个 path 测试）
+cargo test                        # 全部测试
 cargo test <子串>                 # 按测试名过滤，如 cargo test path
 cargo clippy
 cargo fmt

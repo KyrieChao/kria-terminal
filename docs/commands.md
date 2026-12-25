@@ -8,6 +8,7 @@
 - 领域对象是带 `type_tag` 的 `Record`，字段扁平化。
 - 字段引用 `.field`，变量引用 `$var`，枚举 `PascalCase`，不靠上下文猜。
 - Security 分级：`safe`（直接执行）/ `dangerous`（人工确认）/ `destructive`（强制人工确认）。
+- 当前已实现的算子语义与错误语义以 `README.md` 为准（`pick` 的投影是普通 Record，不自动保留 `type_tag`；显式选 `.type_tag` 时照常保留）。
 
 ---
 
@@ -28,16 +29,16 @@
 
 | 字段 | 类型 | 说明 |
 | :--- | :--- | :--- |
+| `type_tag` | `Str` | 领域对象标签，固定为 `"fs.entry"` |
 | `name` | `Str` | 文件名 |
 | `path` | `Str` | 绝对路径（不解析符号链接） |
 | `relative_path` | `Str` / `Null` | 相对项目根的路径；项目根按 `.kria_terminal.toml` 显式文件 → `.git`/`Cargo.toml`/`package.json` 等标记 → cwd 回退的顺序解析，会话启动时缓存一次；不在项目内为 `Null` |
 | `size` | `Int` | 字节数 |
 | `type` | `File` / `Dir` / `Symlink` | 类型 |
-| `mode` | `Str` | 权限串（如 `-rw-r--r--`、`drwxr-xr-x`） |
-| `modified` | `Int` | 修改时间（Unix 时间戳） |
-| `accessed` | `Int` | 访问时间（Unix 时间戳） |
+| `mode` | `Int` | 权限位（八进制 `0o666`，JSON 里为十进制 `438`）；人侧渲染为 `-rw-r--r--` 权限串 |
+| `modified` | `Int` / `Null` | 修改时间（Unix 时间戳；文件系统不支持时为 `Null`） |
+| `accessed` | `Int` / `Null` | 访问时间（Unix 时间戳；文件系统不支持时为 `Null`） |
 | `created` | `Int` / `Null` | 创建时间（Unix 时间戳；文件系统不支持时为 `Null`） |
-| `readonly` | `Bool` | 是否只读 |
 | `symlink_target` | `Str` / `Null` | 符号链接目标；非符号链接为 `Null` |
 
 `fs.stat` / `fs.list` 对符号链接都不跟随（`symlink_metadata` / `DirEntry::metadata` 语义），`type` 报 `Symlink`。
@@ -142,13 +143,15 @@
 
 | 算子 | 作用 |
 | :--- | :--- |
-| `filter { ... }` | 条件过滤，返回 `List` |
+| `filter { ... }` | 惰性条件过滤（Stream -> Stream） |
 | `stat [{ 条件 }]` | 详情视图（等价于 `ls -l`：权限 / 大小 / 修改时间 / 名字）；带条件块时先过滤 |
-| `sort-by .field [--desc]` | 按字段排序 |
-| `pick .f1 .f2` | 投影字段 |
+| `sort-by .field [--desc]` | 障碍算子：按字段稳定排序；升序 `Null` 最前、降序最后，非空键必须同类型 |
+| `pick .f1 .f2` | 投影字段，产出普通 Record |
 | `take <n>` | 取前 n 个 |
-| `count` | 计数 |
-| `get .field` | 取单个字段 |
+| `count` | 障碍算子：计数（只数 `Ok` 项），产出 `Int` |
+| `get .field` | 逐项取字段值作为新的流项 |
+
+已实现算子（`filter` / `take` / `count` / `pick` / `get` / `sort-by`）的详细语义见 `README.md`「算子语义」「流错误语义」两节。字段引用必须写 `.field`（支持 `.a.b`），裸标识符报错。
 
 ### 变量
 

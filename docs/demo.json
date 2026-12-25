@@ -1,0 +1,83 @@
+{
+    "ok": true,
+    "data": {
+        "cwd": "D:\\Work\\WorkPlan\\rust\\kria\\Terminal",
+        "errors": [],
+        "items": [
+            {
+                "accessed": 1797996643,
+                "created": 1795006258,
+                "mode": 438,
+                "modified": 1797996643,
+                "name": ".git",
+                "path": "D:\\Work\\WorkPlan\\rust\\kria\\Terminal\\.git",
+                "relative_path": ".git",
+                "size": 0,
+                "symlink_target": null,
+                "type": "Dir"
+            },
+            {
+                "accessed": 1797995889,
+                "created": 1797411770,
+                "mode": 438,
+                "modified": 1797412572,
+                "name": ".vscode",
+                "path": "D:\\Work\\WorkPlan\\rust\\kria\\Terminal\\.vscode",
+                "relative_path": ".vscode",
+                "size": 0,
+                "symlink_target": null,
+                "type": "Dir"
+            },
+            {
+                "accessed": 1797995123,
+                "created": 1797842444,
+                "mode": 438,
+                "modified": 1797843247,
+                "name": "c",
+                "path": "D:\\Work\\WorkPlan\\rust\\kria\\Terminal\\c",
+                "relative_path": "c",
+                "size": 0,
+                "symlink_target": null,
+                "type": "Dir"
+            },
+            {
+                "accessed": 1797995891,
+                "created": 1797389707,
+                "mode": 438,
+                "modified": 1797942124,
+                "name": "docs",
+                "path": "D:\\Work\\WorkPlan\\rust\\kria\\Terminal\\docs",
+                "relative_path": "docs",
+                "size": 0,
+                "symlink_target": null,
+                "type": "Dir"
+            },
+            {
+                "accessed": 1797995891,
+                "created": 1795006258,
+                "mode": 438,
+                "modified": 1797941968,
+                "name": "src",
+                "path": "D:\\Work\\WorkPlan\\rust\\kria\\Terminal\\src",
+                "relative_path": "src",
+                "size": 0,
+                "symlink_target": null,
+                "type": "Dir"
+            },
+            {
+                "accessed": 1797995317,
+                "created": 1797412451,
+                "mode": 438,
+                "modified": 1797941908,
+                "name": "target",
+                "path": "D:\\Work\\WorkPlan\\rust\\kria\\Terminal\\target",
+                "relative_path": "target",
+                "size": 0,
+                "symlink_target": null,
+                "type": "Dir"
+            }
+        ],
+        "mode": "Detail",
+        "session": "s-16376-ec78"
+    }
+}

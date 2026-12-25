@@ -6,23 +6,55 @@
 
 ## 已实现功能
 
-### 命令
+### 命令与算子
 
-| 命令 | 说明 | 示例 |
+| 命令 / 算子 | 说明 | 示例 |
 | :--- | :--- | :--- |
 | `fs.list [path]` | 惰性列出目录项，默认当前目录 `.`；名称横向输出，目录带 `/` 后缀 | `fs.list`、`fs.list src` |
 | `fs.stat <path...>` | 输出一个或多个路径的全部字段块 | `fs.stat Cargo.toml src` |
 | `cd [path]` | 切换当前目录并重新探测项目根，默认回到用户主目录 | `cd src`、`cd` |
 | `pwd` | 输出当前工作目录的绝对路径 | `pwd` |
-| `filter { 条件 }` | 惰性过滤管道项，条件为真时放行 | `fs.list \| filter { type == File }` |
-| `stat [{ 条件 }]` | 切换为 `ls -l` 风格详情视图，可选带条件块过滤 | `fs.list \| stat { type == File }` |
+| `filter { 条件 }` | 惰性过滤管道项，条件为真时放行 | `fs.list \| filter { .type == File }` |
+| `stat [{ 条件 }]` | 切换为 `ls -l` 风格详情视图，可选带条件块过滤 | `fs.list \| stat { .type == File }` |
+| `take <n>` | 取前 n 个流项；凑够后立即停止，不再向上游拉取（`n = 0` 不拉取） | `fs.list \| take 5` |
+| `count` | 收齐输入并计数，产出 `Int` | `fs.list \| count` |
+| `pick .f1 .f2 ...` | 投影所选字段，产出普通 Record（不自动保留 `type_tag`） | `fs.list \| pick .name .size` |
+| `get .field` | 逐项取出字段值作为新的流项 | `fs.list \| get .name` |
+| `sort-by .field [--desc]` | 按字段稳定排序，`--desc` 降序 | `fs.list \| sort-by .size --desc` |
 | `exit` | 退出 REPL | `exit` |
 
 ### 管道与惰性流
 
 - 阶段之间用 `|` 连接，`fs.list` 产出的目录项是惰性迭代器：每拉取一项才读取目录项并构造对象。
-- `filter` 是惰性适配器，拉一项处理一项；`stat` 只改变渲染模式，不物化整包数据。
+- `filter` / `take` / `pick` / `get` 是惰性适配器，拉一项处理一项；`stat` 只改变渲染模式，不物化整包数据。
+- `count` / `sort-by` 是障碍算子：必须收齐上游才能给出结果；`take <n>` 凑够 n 项即短路，不再拉取后面的项。
 - 管道内传递的是 `Value` 对象，不经过文本序列化。
+
+### 算子语义
+
+- 字段引用必须带点：`filter { .size > 10 }`、`sort-by .size`、`pick .name .size`。
+  支持嵌套路径（如 `.owner.name`）；裸标识符 `type == File` 会报错，不再当作字段。
+- `take <n>`：只产出前 n 个流项（`Err` 项也占一个名额），到 n 就返回 `None`。
+- `count`：只统计 `Ok` 项；最后产出一个 `Value::Int`。
+- `pick .f1 .f2 ...`：每个 Record 变成一个只含所选字段的新 Record；字段按原结构重建
+  （`.owner.name` → `owner: { name: ... }`）。投影结果不自动保留 `type_tag`。
+- `get .field`：每个 Record 产出它的字段值；嵌套路径同样可用。
+- `sort-by .field [--desc]`：稳定排序；升序时 `Null` 排最前、降序时排最后（`null` 可与非空键混排）；
+  非空键必须同属 `Int` / `Str` / `Bool` 之一，类型不一致即报错。`--desc` 可写在字段前后。
+- 渲染模式以最后产出数据的阶段为准：`pick` → `Fields`，`count` / `get` → `Name`（标量输出），
+  `filter` / `sort-by` / `take` 不改变模式。
+
+### 流错误语义
+
+- **源项的 I/O 错误是项错误**（`StreamError::item`）：产出 `Err` 项后继续。例：`fs.stat` 中某个路径不存在，
+  后面的路径照常处理；`fs.list` 读某个目录项失败只影响该项。
+- **算子求值错误是程序错误**（`StreamError::fatal`）：产出 `Err` 项后立即停流，后续项不再处理。
+  例：`filter` 条件类型不匹配、`pick` / `get` 字段不存在、输入不是 Record、
+  `sort-by` 类型不一致。求值错误不会产出半截结果（如排序结果）。
+- 上游 `Err` 对下游原样透传并保留类别；下游遇到 `fatal` 也会停止向上游拉取。
+- `count` / `sort-by` 先把途中收到的项错误转发出去；只要上游出现过 `fatal`，就把它转发后停流，
+  不再产出计数 / 排序结果。没有 `fatal` 时 `count` 只数 `Ok` 项，`sort-by` 只排序 `Ok` 项。
+- `take` 按流项计数（`Err` 也占名额）；遇到 `fatal` 后不再向上游拉取。
 
 ### `fs.entry` 对象字段
 
@@ -30,14 +62,14 @@
 
 | 字段 | 说明 |
 | :--- | :--- |
+| `type_tag` | 领域对象标签，固定为 `fs.entry`；渲染层据此识别目录项，而不是猜字段形状 |
 | `name` | 条目名称 |
 | `path` | 绝对路径（不解析符号链接） |
 | `relative_path` | 相对项目根的路径；不在项目内时为 `Null` |
 | `size` | 字节数 |
 | `type` | `File` / `Dir` / `Symlink`（`fs.stat` 与 `fs.list` 均不跟随符号链接） |
-| `mode` | 权限串，如 `-rw-r--r--`（Windows 上为只读近似） |
+| `mode` | 权限位整数（八进制 `0o666` 在 JSON 里表现为十进制 `438`）；人侧渲染时转为 `-rw-rw-rw-` 这类 rwx 串（Windows 上为只读近似 `0o444` / `0o666`） |
 | `modified` / `accessed` / `created` | Unix 时间戳（`Int`），缺省为 `Null`；渲染时转为本地时区 `YYYY-MM-DD HH:MM:SS +08:00` |
-| `readonly` | 是否只读 |
 | `symlink_target` | 符号链接目标，非链接或跨盘符时为 `Null` |
 
 ### 项目根探测
@@ -54,7 +86,7 @@
 
 `filter` / `stat` 的 `{ ... }` 块支持：
 
-- 字段访问：`.type`、`.size`（原型中 `.` 会被词法跳过，`type` 与 `.type` 等价）
+- 字段访问：必须写 `.type`、`.size`；嵌套路径 `.owner.name` 先在当前项取 `owner` 再取 `name`
 - 字面量：整数、双引号字符串、`true` / `false`、`null`、PascalCase 枚举标签（如 `File` 被解析为字符串 `"File"`）
 - 比较：`==` `!=` `<` `<=` `>` `>=`
 - 逻辑：`&&`、`||`、`!`，以及圆括号
@@ -69,7 +101,6 @@ Null 比较语义：`null == null` 为真；涉及 `Null` 的大小比较一律�
 ## 尚未实现（规划中的 P0 子集）
 
 - 语句：`let name = expr`、`vars list/get/clear`
-- 算子：`sort-by`（`--desc`）、`pick`、`take`（短路）、`count`、`get`
 - 命令：`fs.read`、`fs.write`、`fs.delete`、`fs.mkdir`
 - 值类型与语法：`Float`、`Bytes`、`List`、`Table`、带单位大小（`1MiB`）、算术、`if/else`、`$变量` 引用等
 - External Batch：`run <program> <args...>`
@@ -87,7 +118,7 @@ cargo test                        # 运行测试
 快速验证（stdin 喂命令）：
 
 ```bash
-printf 'pwd\nfs.list\nfs.list | stat {type == File}\nexit\n' | ./target/debug/kria-terminal.exe
+printf 'pwd\nfs.list\nfs.list | stat {.type == File}\nexit\n' | ./target/debug/kria-terminal.exe
 ```
 
 ## 示例
@@ -97,22 +128,28 @@ printf 'pwd\nfs.list\nfs.list | stat {type == File}\nexit\n' | ./target/debug/kr
 D:\Work\WorkPlan\rust\kria\Terminal
 > fs.list
 .git/  .gitignore  .kria_terminal.toml  Cargo.lock  Cargo.toml  CLAUDE.md  docs/  src/  target/
-> fs.list | stat {type == Dir}
+> fs.list | stat {.type == Dir}
 drw-rw-rw-          0 2026-12-21 17:46:05 +08:00 .git
 drw-rw-rw-          0 2026-12-21 17:43:34 +08:00 docs
 drw-rw-rw-          0 2026-12-21 17:50:06 +08:00 src
 > cd src
 > fs.stat main.rs
+type_tag       fs.entry
 path           D:\Work\WorkPlan\rust\kria\Terminal\src\main.rs
 relative_path  src\main.rs
 name           main.rs
 type           File
 ...
+> fs.list src | sort-by .size --desc | pick .name .size | take 2
+name           ops.rs
+size           31034
+name           pipeline.rs
+size           19605
 ```
 
 ## 会话与 Agent 入口
 
-会话（Session）是常驻实体：启动后待机，持有自己的 cwd、项目根和最近执行结果；人（`--attach`）与 Agent（`--agent`）可以挂到同一个会话上，共享状态。会话元数据写在 `~/.kria/sessions/<id>.json`（可用环境变量 `KRIA_SESSION_DIR` 覆盖目录）。
+会话（Session）是常驻实体：启动后待机，持有自己的 cwd 与项目根；人（`--attach`）与 Agent（`--agent`）可以挂到同一个会话上，共享状态。会话元数据写在 `~/.kria/sessions/<id>.json`（可用环境变量 `KRIA_SESSION_DIR` 覆盖目录）。
 
 ### 启动常驻会话
 
@@ -153,7 +190,7 @@ printf '{"cmd":"list"}\n' | ./target/debug/kria-terminal.exe --agent
 | `{"cmd":"free","session":"s-1"}` | 终止会话 daemon 并删除注册文件 |
 | `--agent --session <id>` | 启动参数：为本进程绑定默认会话，`exec` 省略 `session` 时使用 |
 
-`exec` 响应字段：`ok`、`data.session`、`data.mode`（Name/Detail/Fields）、`data.items`（对象数组，每个 `Value` 转 JSON）、`data.errors`、`data.cwd`、`data.last_results`（该会话最近 10 条结果）。
+`exec` 响应字段：`ok`、`data.session`、`data.mode`（Name/Detail/Fields）、`data.items`（对象数组，每个 `Value` 转 JSON）、`data.errors`、`data.cwd`。
 
 典型 Agent 流程：
 
@@ -164,7 +201,6 @@ printf '{"cmd":"list"}\n' | ./target/debug/kria-terminal.exe --agent
 ### 数据目录
 
 - 会话注册表：`~/.kria/sessions/<id>.json`（daemon 启动写入；`KRIA_SESSION_DIR` 可覆盖）
-- 最近执行结果：会话内存中保存最近 10 条，进程结束即丢失
 
 ## 目录结构
 
@@ -173,18 +209,25 @@ printf '{"cmd":"list"}\n' | ./target/debug/kria-terminal.exe --agent
 | `src/main.rs` | CLI 参数与入口分派（`--new` / `--list` / `--attach` / `--agent` / 本地 REPL） |
 | `src/syntax.rs` | 阶段切分与参数分词（`Stage` / `Arg`） |
 | `src/path.rs` | 跨平台路径形态识别 |
-| `src/value.rs` | `Value` 对象模型、`Stream`、比较语义、JSON 互转 |
-| `src/expr.rs` | 条件表达式词法、语法与求值 |
+| `src/value.rs` | `Value` 对象模型、`Stream`、比较语义、`to_json` |
+| `src/expr.rs` | 条件表达式词法、语法与求值；字段路径解析（`parse_field_path` / `get_path`） |
 | `src/context.rs` | 会话上下文、项目根探测 |
 | `src/fs_cmd.rs` | `fs.list` / `fs.stat` 实现与本地时间格式化 |
-| `src/ops.rs` | 惰性过滤等算子 |
+| `src/ops.rs` | `filter` / `take` / `count` / `pick` / `get` / `sort-by` 算子 |
 | `src/pipeline.rs` | `execute_pipeline` 执行层、渲染模式扫描、`run_pipeline` 薄壳 |
 | `src/render.rs` | 三种渲染模式（`Name` / `Detail` / `Fields`） |
-| `src/session.rs` | `SessionMeta` / 注册表读写 / `Session`（含最近结果） |
+| `src/session.rs` | `SessionMeta` / 注册表读写 / `Session`（当前只持有 `Context`） |
 | `src/protocol.rs` | Agent JSON Lines 协议（`Request` / `Response`）与本地 IPC 端点名 |
 | `src/ipc.rs` | 本地进程间通信：Windows 命名管道 / Unix socket |
 | `src/daemon.rs` | 常驻会话 daemon，处理 Agent 的 `list` / `attach` / `exec` |
 | `src/client.rs` | 客户端：`--list`、`--attach` 交互 REPL、`--agent` JSON 循环 |
+| `src/test_support.rs` | 仅测试编译的小工具：收集流、计数源、临时目录夹具 |
+
+## 测试
+
+单元测试写在模块内部（`#[cfg(test)] mod tests`）：表达式字段规则、各算子的惰性/错误语义、
+管线分派与渲染模式、客户端字段块格式化、路径形态，以及临时目录上的端到端管线。
+跑全部测试用 `cargo test`（crate 是 bin-only，不要加 `--lib` / `--bin`）。
 
 ## 平台说明
 

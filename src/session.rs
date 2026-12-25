@@ -4,7 +4,6 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::context::Context;
-use crate::value::Value;
 
 /// 会话元数据：写进磁盘注册表，供 Agent / 客户端发现与匹配
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,41 +90,20 @@ pub fn new_id() -> String {
     format!("s-{}-{:x}", std::process::id(), nanos & 0xffff)
 }
 
-/// 会话运行态：Context + 最近执行结果（第一版存内存）
+/// 会话运行态：Context（第一版只持有上下文）
 pub struct Session {
     pub context: Context,
-    pub last_results: Vec<Value>,
-    pub max_results: usize,
 }
 
 impl Session {
     pub fn new() -> Self {
         Session {
             context: Context::discover(),
-            last_results: Vec::new(),
-            max_results: 10,
         }
     }
 
     pub fn with_context(context: Context) -> Self {
-        Session {
-            context,
-            last_results: Vec::new(),
-            max_results: 10,
-        }
-    }
-
-    pub fn record_result(&mut self, items: Vec<Value>) {
-        self.last_results.push(Value::Record(
-            items
-                .into_iter()
-                .enumerate()
-                .map(|(i, v)| (i.to_string(), v))
-                .collect(),
-        ));
-        while self.last_results.len() > self.max_results {
-            self.last_results.remove(0);
-        }
+        Session { context }
     }
 }
 

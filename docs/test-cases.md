@@ -2,7 +2,8 @@
 
 每条命令的典型用法与预期输出。前置条件：在项目根 `D:\Work\WorkPlan\rust\kria\Terminal` 下执行，`kria-terminal` 指向 `target/debug/kria-terminal.exe`（或加入 PATH）。
 
-> 本文档已按当前二进制逐节实测（2026-12-22）；输出中的时间戳、文件大小、会话 id、pid 随环境会变。
+> 最近同步：2026-12-25（字段必须写 `.field` + P0 算子 `take` / `count` / `pick` / `get` / `sort-by`）。
+> 输出中的时间戳、文件大小、会话 id、pid 随环境会变。新增算子的手工用例见第 10 节。
 
 ## 1. 本地 REPL（无参数）
 
@@ -27,20 +28,21 @@ D:\Work\WorkPlan\rust\kria\Terminal
 
 ```text
 > fs.list src
-client.rs  context.rs  daemon.rs  expr.rs  fs_cmd.rs  ipc.rs  main.rs  ops.rs  path.rs  pipeline.rs  protocol.rs  render.rs  session.rs  syntax.rs  value.rs
+client.rs  context.rs  daemon.rs  expr.rs  fs_cmd.rs  ipc.rs  main.rs  ops.rs  path.rs  pipeline.rs  protocol.rs  render.rs  session.rs  syntax.rs  test_support.rs  value.rs
 ```
 
 ## 3. `fs.stat <path...>`
 
 | 案例 | 输入 | 预期 |
 | :--- | :--- | :--- |
-| 单文件 | `fs.stat Cargo.toml` | 输出 11 字段块，`path` 为绝对路径、`relative_path` 相对项目根 |
+| 单文件 | `fs.stat Cargo.toml` | 输出 11 字段块（含 `type_tag: fs.entry`），`path` 为绝对路径、`relative_path` 相对项目根 |
 | 多路径 | `fs.stat Cargo.toml src` | 两段字段块，按参数顺序 |
 | 不存在路径 | `fs.stat nope.txt` | stderr: `错误: fs.stat: nope.txt: 系统找不到指定的文件。 (os error 2)`，其余路径不受影响 |
 | 无参数 | `fs.stat` | stderr: `错误: fs.stat 需要路径` |
 
 ```text
 > fs.stat Cargo.toml
+type_tag       fs.entry
 path           D:\Work\WorkPlan\rust\kria\Terminal\Cargo.toml
 relative_path  Cargo.toml
 name           Cargo.toml
@@ -50,7 +52,6 @@ mode           -rw-rw-rw-
 modified       2026-12-21 17:30:04 +08:00
 accessed       2026-12-22 20:21:25 +08:00
 created        2026-12-21 17:30:04 +08:00
-readonly       false
 symlink_target -
 ```
 
@@ -69,23 +70,24 @@ symlink_target -
 
 | 案例 | 输入 | 预期 |
 | :--- | :--- | :--- |
-| 类型过滤 | `fs.list | filter {type == File}` | 只列出文件 |
-| 组合条件 | `fs.list | filter {type == File && size > 100}` | 大小 > 100 字节的文件 |
-| 反向 | `fs.list | filter {type != Dir}` | 排除目录 |
-| 类型不匹配 | `fs.list | filter {size == "abc"}` | 遇首个错误即中止流：仅一行 stderr `错误: 类型不匹配: Int(N) 与 Str("abc")`，后续条目不再处理；Agent 侧 `errors` 1 条、`items` 为空、`ok` 仍为 true |
-| 字段不存在 | `fs.list | filter {nosuchfield == 1}` | 同类型不匹配：遇首个错误即中止，stderr `错误: 字段不存在: nosuchfield`；Agent 侧 `errors` 1 条、`items` 为空、`ok` 仍为 true |
-| 无输入 | `filter {type == File}` | stderr: `错误: filter 需要管道输入` |
+| 类型过滤 | `fs.list | filter { .type == File }` | 只列出文件 |
+| 组合条件 | `fs.list | filter { .type == File && .size > 100 }` | 大小 > 100 字节的文件 |
+| 反向 | `fs.list | filter { .type != Dir }` | 排除目录 |
+| 裸标识符 | `fs.list | filter { type == File }` | stderr: `错误: 字段必须写 .type 形式：不接受裸标识符`（不再把 `type` 当字段） |
+| 类型不匹配 | `fs.list | filter { .size == "abc" }` | 遇首个错误即中止流：仅一行 stderr `错误: 类型不匹配: Int(N) 与 Str("abc")`，后续条目不再处理；Agent 侧 `errors` 1 条、`items` 为空、`ok` 仍为 true |
+| 字段不存在 | `fs.list | filter { .nosuchfield == 1 }` | 同类型不匹配：遇首个错误即中止，stderr `错误: 字段不存在: nosuchfield`；Agent 侧 `errors` 1 条、`items` 为空、`ok` 仍为 true |
+| 无输入 | `filter { .type == File }` | stderr: `错误: filter 需要管道输入` |
 
 ## 6. `stat [{ 条件 }]`
 
 | 案例 | 输入 | 预期 |
 | :--- | :--- | :--- |
 | 全部详情 | `fs.list | stat` | `ls -l` 风格：权限、大小、时间、名字 |
-| 带过滤 | `fs.list | stat {type == Dir}` | 仅目录的详情行 |
-| 模式覆盖 | `fs.list | stat {type == Dir} | fs.list src` | 渲染模式以最后产出数据的阶段为准：回到 `Name`（横向列 `src` 下文件），Agent 响应 `mode: "Name"` |
+| 带过滤 | `fs.list | stat { .type == Dir }` | 仅目录的详情行 |
+| 模式覆盖 | `fs.list | stat { .type == Dir } | fs.list src` | 渲染模式以最后产出数据的阶段为准：回到 `Name`（横向列 `src` 下文件），Agent 响应 `mode: "Name"` |
 
 ```text
-> fs.list | stat {type == Dir}
+> fs.list | stat { .type == Dir }
 drw-rw-rw-          0 2026-12-21 17:57:42 +08:00 .git
 drw-rw-rw-          0 2026-12-16 17:16:12 +08:00 .vscode
 drw-rw-rw-          0 2026-12-21 16:54:07 +08:00 c
@@ -167,17 +169,20 @@ $ printf '{"cmd":"attach","session":"s-28684-a414"}\n' | kria-terminal --agent
 {"ok":true,"data":{"endpoint":"\\\\.\\pipe\\kria-terminal-s-28684-a414","id":"s-28684-a414","label":"Kria 构建","project_root":"D:\\...\\Terminal","tags":["rust","build"]}}
 
 $ printf '{"cmd":"exec","session":"s-28684-a414","input":"pwd"}\n' | kria-terminal --agent
-{"ok":true,"data":{"cwd":"D:\\...\\Terminal\\src","errors":[],"items":["D:\\...\\Terminal\\src"],"last_results":[...],"mode":"Name","session":"s-28684-a414"}}
+{"ok":true,"data":{"cwd":"D:\\...\\Terminal\\src","errors":[],"items":["D:\\...\\Terminal\\src"],"mode":"Name","session":"s-28684-a414"}}
 
-$ printf '{"cmd":"exec","session":"s-28684-a414","input":"fs.list | stat {type == Dir}"}\n' | kria-terminal --agent
-{"ok":true,"data":{"cwd":"...","errors":[],"items":[{...},{...}],"last_results":[...],"mode":"Detail","session":"s-28684-a414"}}
+$ printf '{"cmd":"exec","session":"s-28684-a414","input":"fs.list | stat { .type == Dir }"}\n' | kria-terminal --agent
+{"ok":true,"data":{"cwd":"...","errors":[],"items":[{...},{...}],"mode":"Detail","session":"s-28684-a414"}}
 ```
 
 响应语义：
 
-- `ok:true` 仅表示命令级成功；流内执行错误（如路径不存在、类型不匹配）放进 `data.errors`（字符串数组），`ok` 仍为 true。
+- `ok:true` 仅表示命令级成功；流内执行错误放进 `data.errors`（字符串数组），`ok` 仍为 true。
 - **成功判据为 `ok && data.errors.is_empty()`**。
-- 执行级错误遇首个即中止流：`errors` 1 条、`items` 为空。
+- 错误分两类（见 README「流错误语义」）：源项 I/O 错误是项错误（如 `fs.stat` 的一个路径不存在），
+  该 Err 之后的 `Ok` 项照常进入 `items`（例：`fs.stat nope.txt Cargo.toml | count` → `errors` 1 条且 `items:[1]`）；
+  算子求值错误是 `fatal`（如类型不匹配），遇首个即停流，`errors` 1 条、之后不再产出项
+  （如 `fs.list | filter { .size == "abc" } | count` → `items` 为空，不产出计数）。
 - `attach` 只校验会话存在并返回元数据，不维持连接；后续 `exec` 仍需带 `session`（或启动时用 `--agent --session` 绑定）。
 
 错误案例：
@@ -187,8 +192,8 @@ $ printf '{"cmd":"exec","session":"s-28684-a414","input":"fs.list | stat {type =
 | `{"cmd":"exec","session":"s-nope","input":"pwd"}` | `{"ok":false,"error":"会话不存在: s-nope"}` |
 | `not json` | `{"ok":false,"error":"请求解析失败: expected ident at line 1 column 2"}` |
 | `{"cmd":"exec","session":"<id>","input":"nosuchcmd"}` | `{"ok":false,"error":"未知命令: nosuchcmd"}` |
-| `{"cmd":"exec","session":"<id>","input":"fs.list | filter {nosuchfield == 1}"}` | `{"ok":true,"data":{...,"errors":["字段不存在: nosuchfield"],"items":[],...}}` |
-| `{"cmd":"exec","session":"<id>","input":"fs.list | filter {size == \"abc\"}"}` | `{"ok":true,"data":{...,"errors":["类型不匹配: Int(0) 与 Str(\"abc\")"],"items":[],...}}` |
+| `{"cmd":"exec","session":"<id>","input":"fs.list | filter { .nosuchfield == 1 }"}` | `{"ok":true,"data":{...,"errors":["字段不存在: nosuchfield"],"items":[],...}}` |
+| `{"cmd":"exec","session":"<id>","input":"fs.list | filter { .size == \"abc\" }"}` | `{"ok":true,"data":{...,"errors":["类型不匹配: Int(0) 与 Str(\"abc\")"],"items":[],...}}` |
 | `{"cmd":"free","session":"<id>"}` | `{"ok":true,"data":{"freed":"<id>"}}` |
 | `{"cmd":"free","session":"s-nope"}` | `{"ok":false,"error":"会话不存在: s-nope"}` |
 
@@ -233,6 +238,26 @@ kria-terminal --list   # → 没有匹配的会话
 
 ```bash
 cargo build
-cargo test                 # 当前 2 个 path 测试，全过
-printf 'fs.list\nfs.list | stat {type == Dir}\nfs.stat Cargo.toml\npwd\nexit\n' | ./target/debug/kria-terminal.exe
+cargo test                 # 全过
+printf 'fs.list\nfs.list | stat { .type == Dir }\nfs.stat Cargo.toml\npwd\nexit\n' | ./target/debug/kria-terminal.exe
 ```
+
+## 10. P0 算子（take / count / pick / get / sort-by）
+
+以下对应当前 `src/` 目录（16 个源文件）；文件大小与 `fs.list` 枚举顺序随代码变化，升/降序断言以字段值为准。
+
+| 案例 | 输入 | 预期 |
+| :--- | :--- | :--- |
+| take 短路 | `fs.list src \| take 2` | 只输出前两个名字（顺序由目录枚举决定） |
+| take 0 | `fs.list src \| take 0` | 无输出 |
+| 非法 take | `fs.list src \| take abc` | stderr: `错误: take 需要非负整数: abc` |
+| count | `fs.list src \| count` | 输出一个整数（当前为 `16`） |
+| pick | `fs.list src \| filter { .type == File } \| sort-by .size --desc \| pick .name .size \| take 2` | 两段只含 `name` / `size` 的字段块（没有 `type_tag`）；当前第一段是 `ops.rs`、`pipeline.rs` |
+| get | `fs.list src \| get .name \| take 2` | 两个名字各占一行（标量输出不带 `Str(...)` 调试外衣） |
+| sort-by 升序 | `fs.list src \| sort-by .name \| get .name \| take 3` | `client.rs`、`context.rs`、`daemon.rs` |
+| sort-by 降序 | `fs.list src \| sort-by --desc .name \| get .name \| take 3` | 与上行相反顺序的前三个 |
+| 字段必须带点 | `fs.list src \| sort-by size` | stderr: `错误: sort-by: 字段必须写 .name 形式（实际: size）` |
+| 投影缺字段 | `fs.list src \| pick .nosuch` | stderr: `错误: 字段不存在: nosuch`（停流，不产出该行） |
+| 裸字段（filter） | `fs.list src \| filter { type == File }` | stderr: `错误: 字段必须写 .type 形式：不接受裸标识符` |
+
+`sort-by` 的混合类型、空流、`Null` 位置、稳定性与 `take` 的真实短路由 `cargo test ops` 覆盖（构造的内存流无法从 CLI 造字面量数据）。

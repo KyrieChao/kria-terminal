@@ -15,6 +15,8 @@ mod protocol;
 mod render;
 mod session;
 mod syntax;
+#[cfg(test)]
+mod test_support;
 mod value;
 
 #[derive(Parser, Debug)]

@@ -28,31 +28,42 @@ impl Value {
         }
     }
 
-    pub fn from_json(v: &Json) -> Self {
-        match v {
-            Json::Null => Value::Null,
-            Json::Bool(b) => Value::Bool(*b),
-            Json::Number(n) => {
-                Value::Int(n.as_i64().unwrap_or_else(|| n.as_f64().unwrap_or(0.0) as i64))
-            }
-            Json::String(s) => Value::Str(s.clone()),
-            Json::Array(arr) => Value::Record(
-                arr.iter()
-                    .enumerate()
-                    .map(|(i, item)| (i.to_string(), Value::from_json(item)))
-                    .collect(),
-            ),
-            Json::Object(obj) => Value::Record(
-                obj.iter()
-                    .map(|(k, v)| (k.clone(), Value::from_json(v)))
-                    .collect(),
-            ),
+}
+
+/// 流项错误。必须带上“能不能继续”的类别，下游障碍算子才分得清：
+/// 源项的 I/O 错误（item）可以继续；算子求值错误（fatal）之后流必须停，不能再产出计数/排序结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamError {
+    pub message: String,
+    pub fatal: bool,
+}
+
+impl StreamError {
+    /// 源项 I/O 错误：产出后流继续
+    pub fn item(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            fatal: false,
+        }
+    }
+
+    /// 算子求值错误：产出后流停止；下游障碍算子也不能再产出结果
+    pub fn fatal(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            fatal: true,
         }
     }
 }
 
+impl std::fmt::Display for StreamError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 /// 管道里的惰性流：每次 next() 才产出一个对象
-pub type Stream = Box<dyn Iterator<Item = Result<Value, String>>>;
+pub type Stream = Box<dyn Iterator<Item = Result<Value, StreamError>>>;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CmpOp {

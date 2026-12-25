@@ -4,7 +4,7 @@ use crate::value::{CmpOp, Value, compare};
 
 #[derive(Debug, Clone)]
 pub enum Expr {
-    Field(String),
+    Field(Vec<String>),
     Lit(Value),
     Cmp {
         op: CmpOp,
@@ -19,6 +19,8 @@ pub enum Expr {
 #[derive(Debug, Clone, PartialEq)]
 enum ETok {
     Ident(String),
+    /// `.name` 或 `.a.b`：字段引用必须带点
+    Field(Vec<String>),
     Int(i64),
     Str(String),
     Op(CmpOp),
@@ -107,8 +109,27 @@ fn lex_expr(s: &str) -> Result<Vec<ETok>, String> {
                 i += 1;
                 out.push(ETok::Str(s));
             }
-            // 允许 .type 这种带点字段写法：点本身不产生 token
-            '.' => i += 1,
+            '.' => {
+                i += 1;
+                let mut path = Vec::new();
+                loop {
+                    let start = i;
+                    match cs.get(i) {
+                        Some(c) if c.is_alphabetic() || *c == '_' => i += 1,
+                        _ => return Err("字段必须写 .name 形式".into()),
+                    }
+                    while i < cs.len() && (cs[i].is_alphanumeric() || cs[i] == '_') {
+                        i += 1;
+                    }
+                    path.push(cs[start..i].iter().collect::<String>());
+                    if cs.get(i) == Some(&'.') {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                out.push(ETok::Field(path));
+            }
             c if c.is_ascii_digit() => {
                 let start = i;
                 while i < cs.len() && cs[i].is_ascii_digit() {
@@ -206,8 +227,9 @@ impl ExprParser {
                 _ if name.chars().next().is_some_and(|c| c.is_uppercase()) => {
                     Ok(Expr::Lit(Value::Str(name)))
                 }
-                _ => Ok(Expr::Field(name)),
+                _ => Err(format!("字段必须写 .{name} 形式：不接受裸标识符")),
             },
+            Some(ETok::Field(path)) => Ok(Expr::Field(path)),
             Some(ETok::Int(n)) => Ok(Expr::Lit(Value::Int(n))),
             Some(ETok::Str(s)) => Ok(Expr::Lit(Value::Str(s))),
             Some(ETok::LParen) => {
@@ -232,12 +254,57 @@ pub fn parse_expr(s: &str) -> Result<Expr, String> {
     Ok(e)
 }
 
+/// 把算子参数里的字段引用（如 `.size`、`.owner.name`）解析成路径段
+pub fn parse_field_path(s: &str) -> Result<Vec<String>, String> {
+    let mut parts = s.split('.');
+    if parts.next() != Some("") {
+        return Err(format!("字段必须写 .name 形式（实际: {s}）"));
+    }
+    let mut path = Vec::new();
+    for part in parts {
+        let mut chars = part.chars();
+        let valid = matches!(chars.next(), Some(c) if c.is_alphabetic() || c == '_')
+            && chars.all(|c| c.is_alphanumeric() || c == '_');
+        if !valid {
+            return Err(format!("字段必须写 .name 形式（实际: {s}）"));
+        }
+        path.push(part.to_string());
+    }
+    if path.is_empty() {
+        return Err(format!("字段必须写 .name 形式（实际: {s}）"));
+    }
+    Ok(path)
+}
+
+/// 按字段路径取值：`.a.b` 先取 a，再在 a 的 Record 里取 b
+pub fn get_path<'a>(
+    fields: &'a BTreeMap<String, Value>,
+    path: &[String],
+) -> Result<&'a Value, String> {
+    let mut parts = path.iter();
+    let first = parts.next().ok_or_else(|| "字段路径为空".to_string())?;
+    let mut current = fields
+        .get(first)
+        .ok_or_else(|| format!("字段不存在: {first}"))?;
+    let mut prefix = first.clone();
+    for part in parts {
+        let next_prefix = format!("{prefix}.{part}");
+        match current {
+            Value::Record(inner) => {
+                current = inner
+                    .get(part)
+                    .ok_or_else(|| format!("字段不存在: {next_prefix}"))?;
+            }
+            _ => return Err(format!("字段访问失败: {prefix} 不是 Record")),
+        }
+        prefix = next_prefix;
+    }
+    Ok(current)
+}
+
 pub fn eval(expr: &Expr, fields: &BTreeMap<String, Value>) -> Result<Value, String> {
     match expr {
-        Expr::Field(name) => fields
-            .get(name)
-            .cloned()
-            .ok_or_else(|| format!("字段不存在: {name}")),
+        Expr::Field(path) => get_path(fields, path).cloned(),
         Expr::Lit(v) => Ok(v.clone()),
         Expr::Not(e) => Ok(Value::Bool(!as_bool(eval(e, fields)?)?)),
         Expr::And(a, b) => {
@@ -264,5 +331,82 @@ fn as_bool(v: Value) -> Result<bool, String> {
     match v {
         Value::Bool(b) => Ok(b),
         other => Err(format!("条件不是布尔值: {other:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fields(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn dotted_field_is_required() {
+        let ast = parse_expr(".size > 10").unwrap();
+        let f = fields(&[("size", Value::Int(20))]);
+        assert_eq!(eval(&ast, &f).unwrap(), Value::Bool(true));
+
+        let err = parse_expr("size > 10").unwrap_err();
+        assert!(err.contains("字段必须写"), "错误信息: {err}");
+    }
+
+    #[test]
+    fn literals_are_not_mistaken_for_fields() {
+        let f = fields(&[]);
+        assert_eq!(
+            eval(&parse_expr("true").unwrap(), &f).unwrap(),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            eval(&parse_expr("false").unwrap(), &f).unwrap(),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            eval(&parse_expr("null").unwrap(), &f).unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            eval(&parse_expr("File").unwrap(), &f).unwrap(),
+            Value::Str("File".into())
+        );
+    }
+
+    #[test]
+    fn nested_field_path_is_followed() {
+        let owner = Value::Record(fields(&[("name", Value::Str("kria".into()))]));
+        let f = fields(&[("owner", owner)]);
+        assert_eq!(
+            eval(&parse_expr(".owner.name == \"kria\"").unwrap(), &f).unwrap(),
+            Value::Bool(true)
+        );
+        assert!(
+            eval(&parse_expr(".owner.missing").unwrap(), &f)
+                .unwrap_err()
+                .contains("字段不存在")
+        );
+        let f2 = fields(&[("owner", Value::Int(1))]);
+        assert!(
+            eval(&parse_expr(".owner.name").unwrap(), &f2)
+                .unwrap_err()
+                .contains("不是 Record")
+        );
+    }
+
+    #[test]
+    fn parse_field_path_rejects_bare_and_empty_segments() {
+        assert_eq!(
+            parse_field_path(".a.b").unwrap(),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        assert!(parse_field_path("a.b").is_err());
+        assert!(parse_field_path(".a.").is_err());
+        assert!(parse_field_path(".a..b").is_err());
+        assert!(parse_field_path(".").is_err());
+        assert!(parse_field_path(".1a").is_err());
     }
 }

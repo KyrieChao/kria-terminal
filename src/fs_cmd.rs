@@ -5,23 +5,32 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use crate::context::relative_under;
-use crate::value::{Stream, Value};
+use crate::value::{Stream, StreamError, Value};
+
+/// 目录项领域对象的类型标签；渲染层按它识别对象，而不是猜字段形状
+pub const FS_ENTRY_TAG: &str = "fs.entry";
 
 pub fn fs_list(path: &str, project_root: &Path) -> Stream {
     let root = project_root.to_path_buf();
     match fs::read_dir(path) {
         Ok(rd) => Box::new(rd.map(move |entry| {
-            let entry = entry.map_err(|e| format!("fs.list: {e}"))?;
-            entry_to_record(&entry, &root)
+            let entry = entry.map_err(|e| StreamError::item(format!("fs.list: {e}")))?;
+            entry_to_record(&entry, &root).map_err(StreamError::item)
         })),
-        Err(e) => Box::new(std::iter::once(Err(format!("fs.list: {path}: {e}")))),
+        Err(e) => Box::new(std::iter::once(Err(StreamError::item(format!(
+            "fs.list: {path}: {e}"
+        ))))),
     }
 }
 
 /// fs.stat：对每个路径产出一项；单个路径失败只产生一个 Err 项，不中断其余路径
 pub fn fs_stat(paths: Vec<String>, project_root: &Path) -> Stream {
     let root = project_root.to_path_buf();
-    Box::new(paths.into_iter().map(move |p| stat_one(&p, &root)))
+    Box::new(
+        paths
+            .into_iter()
+            .map(move |p| stat_one(&p, &root).map_err(StreamError::item)),
+    )
 }
 
 // symlink_metadata 不跟随符号链接，与 fs.list 的 DirEntry::metadata 语义一致
@@ -84,6 +93,10 @@ fn metadata_to_record(
         .and_then(|a| relative_under(project_root, a));
 
     let mut fields = BTreeMap::new();
+    fields.insert(
+        "type_tag".to_string(),
+        Value::Str(FS_ENTRY_TAG.to_string()),
+    );
     fields.insert("name".to_string(), Value::Str(name));
     fields.insert(
         "path".to_string(),
@@ -101,14 +114,10 @@ fn metadata_to_record(
     );
     fields.insert("size".to_string(), Value::Int(md.len() as i64));
     fields.insert("type".to_string(), Value::Str(tp.to_string()));
-    fields.insert("mode".to_string(), Value::Str(mode_string(md, tp)));
+    fields.insert("mode".to_string(), Value::Int(mode_bits(md)));
     fields.insert("modified".to_string(), time_value(md.modified()));
     fields.insert("accessed".to_string(), time_value(md.accessed()));
     fields.insert("created".to_string(), time_value(md.created()));
-    fields.insert(
-        "readonly".to_string(),
-        Value::Bool(md.permissions().readonly()),
-    );
     fields.insert(
         "symlink_target".to_string(),
         match symlink_target {
@@ -119,40 +128,38 @@ fn metadata_to_record(
     Value::Record(fields)
 }
 
-/// 生成 ls -l 风格权限串（如 -rw-r--r--、drwxr-xr-x）
+/// 权限位：Unix 上取低 9 位（owner/group/other 的 rwx，形如 0o666）；Windows 上用只读标志近似为 0o444 或 0o666
 #[cfg(unix)]
-fn mode_string(md: &fs::Metadata, tp: &str) -> String {
+fn mode_bits(md: &fs::Metadata) -> i64 {
     use std::os::unix::fs::PermissionsExt;
-    let type_char = match tp {
-        "Dir" => 'd',
-        "Symlink" => 'l',
-        _ => '-',
-    };
-    let mode = md.permissions().mode();
-    let mut s = String::with_capacity(10);
-    s.push(type_char);
-    for shift in [6, 3, 0] {
-        s.push(if mode & (4 << shift) != 0 { 'r' } else { '-' });
-        s.push(if mode & (2 << shift) != 0 { 'w' } else { '-' });
-        s.push(if mode & (1 << shift) != 0 { 'x' } else { '-' });
-    }
-    s
+    (md.permissions().mode() & 0o777) as i64
 }
 
 // Windows 开发机适配：没有 Unix mode 位，用只读标志近似
 #[cfg(not(unix))]
-fn mode_string(md: &fs::Metadata, tp: &str) -> String {
+fn mode_bits(md: &fs::Metadata) -> i64 {
+    if md.permissions().readonly() {
+        0o444
+    } else {
+        0o666
+    }
+}
+
+/// 权限位 → ls -l 风格权限串（如 -rw-r--r--、drwxr-xr-x），供人侧渲染使用
+pub fn mode_string(bits: i64, tp: &str) -> String {
     let type_char = match tp {
         "Dir" => 'd',
         "Symlink" => 'l',
         _ => '-',
     };
-    let rwx = if md.permissions().readonly() {
-        "r--r--r--"
-    } else {
-        "rw-rw-rw-"
-    };
-    format!("{type_char}{rwx}")
+    let mut s = String::with_capacity(10);
+    s.push(type_char);
+    for shift in [6, 3, 0] {
+        s.push(if bits & (4 << shift) != 0 { 'r' } else { '-' });
+        s.push(if bits & (2 << shift) != 0 { 'w' } else { '-' });
+        s.push(if bits & (1 << shift) != 0 { 'x' } else { '-' });
+    }
+    s
 }
 
 /// Unix 时间戳 → 本地时间 "YYYY-MM-DD HH:MM:SS +08:00"（24 小时制，带时区偏移）
