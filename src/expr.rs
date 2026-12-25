@@ -5,6 +5,8 @@ use crate::value::{CmpOp, Value, compare};
 #[derive(Debug, Clone)]
 pub enum Expr {
     Field(Vec<String>),
+    /// `$name` 或 `$config.owner`：从会话变量表取值
+    Var(Vec<String>),
     Lit(Value),
     Cmp {
         op: CmpOp,
@@ -21,6 +23,8 @@ enum ETok {
     Ident(String),
     /// `.name` 或 `.a.b`：字段引用必须带点
     Field(Vec<String>),
+    /// `$name` 或 `$config.owner`：变量引用必须带 $
+    Var(Vec<String>),
     Int(i64),
     Str(String),
     Op(CmpOp),
@@ -29,6 +33,28 @@ enum ETok {
     Not,
     LParen,
     RParen,
+}
+
+/// 扫描 `.` / `$` 之后的多段标识符（`a` 或 `a.b.c`）；失败返回 None
+fn scan_ident_path(cs: &[char], i: &mut usize) -> Option<Vec<String>> {
+    let mut path = Vec::new();
+    loop {
+        let start = *i;
+        match cs.get(*i) {
+            Some(c) if c.is_alphabetic() || *c == '_' => *i += 1,
+            _ => return None,
+        }
+        while *i < cs.len() && (cs[*i].is_alphanumeric() || cs[*i] == '_') {
+            *i += 1;
+        }
+        path.push(cs[start..*i].iter().collect::<String>());
+        if cs.get(*i) == Some(&'.') {
+            *i += 1;
+            continue;
+        }
+        break;
+    }
+    Some(path)
 }
 
 fn lex_expr(s: &str) -> Result<Vec<ETok>, String> {
@@ -99,11 +125,28 @@ fn lex_expr(s: &str) -> Result<Vec<ETok>, String> {
             '"' => {
                 i += 1;
                 let mut s = String::new();
-                while i < cs.len() && cs[i] != '"' {
-                    s.push(cs[i]);
-                    i += 1;
+                while i < cs.len() {
+                    let ch = cs[i];
+                    if ch == '\\' {
+                        // 与命令参数的分词规则一致：只有 \" 和 \\ 是转义，其他反斜杠原样保留
+                        match cs.get(i + 1) {
+                            Some(&'"') | Some(&'\\') => {
+                                s.push(cs[i + 1]);
+                                i += 2;
+                            }
+                            _ => {
+                                s.push('\\');
+                                i += 1;
+                            }
+                        }
+                    } else if ch == '"' {
+                        break;
+                    } else {
+                        s.push(ch);
+                        i += 1;
+                    }
                 }
-                if i >= cs.len() {
+                if i >= cs.len() || cs[i] != '"' {
                     return Err("字符串未闭合".into());
                 }
                 i += 1;
@@ -111,24 +154,17 @@ fn lex_expr(s: &str) -> Result<Vec<ETok>, String> {
             }
             '.' => {
                 i += 1;
-                let mut path = Vec::new();
-                loop {
-                    let start = i;
-                    match cs.get(i) {
-                        Some(c) if c.is_alphabetic() || *c == '_' => i += 1,
-                        _ => return Err("字段必须写 .name 形式".into()),
-                    }
-                    while i < cs.len() && (cs[i].is_alphanumeric() || cs[i] == '_') {
-                        i += 1;
-                    }
-                    path.push(cs[start..i].iter().collect::<String>());
-                    if cs.get(i) == Some(&'.') {
-                        i += 1;
-                        continue;
-                    }
-                    break;
+                match scan_ident_path(&cs, &mut i) {
+                    Some(path) => out.push(ETok::Field(path)),
+                    None => return Err("字段必须写 .name 形式".into()),
                 }
-                out.push(ETok::Field(path));
+            }
+            '$' => {
+                i += 1;
+                match scan_ident_path(&cs, &mut i) {
+                    Some(path) => out.push(ETok::Var(path)),
+                    None => return Err("变量必须写 $name 形式".into()),
+                }
             }
             c if c.is_ascii_digit() => {
                 let start = i;
@@ -230,6 +266,7 @@ impl ExprParser {
                 _ => Err(format!("字段必须写 .{name} 形式：不接受裸标识符")),
             },
             Some(ETok::Field(path)) => Ok(Expr::Field(path)),
+            Some(ETok::Var(path)) => Ok(Expr::Var(path)),
             Some(ETok::Int(n)) => Ok(Expr::Lit(Value::Int(n))),
             Some(ETok::Str(s)) => Ok(Expr::Lit(Value::Str(s))),
             Some(ETok::LParen) => {
@@ -276,6 +313,53 @@ pub fn parse_field_path(s: &str) -> Result<Vec<String>, String> {
     Ok(path)
 }
 
+/// 把变量引用 `$name` / `$config.owner` 解析成路径段（必须带 `$`）
+pub fn parse_var_path(s: &str) -> Result<Vec<String>, String> {
+    let Some(rest) = s.strip_prefix('$') else {
+        return Err(format!("变量必须写 $name 形式（实际: {s}）"));
+    };
+    let mut path = Vec::new();
+    for part in rest.split('.') {
+        let mut chars = part.chars();
+        let valid = matches!(chars.next(), Some(c) if c.is_alphabetic() || c == '_')
+            && chars.all(|c| c.is_alphanumeric() || c == '_');
+        if !valid {
+            return Err(format!("变量必须写 $name 形式（实际: {s}）"));
+        }
+        path.push(part.to_string());
+    }
+    if path.is_empty() {
+        return Err(format!("变量必须写 $name 形式（实际: {s}）"));
+    }
+    Ok(path)
+}
+
+/// 从变量表按路径取值：`$config.owner` 先在变量表取 config，再在它的 Record 里取 owner
+pub fn get_var<'a>(
+    vars: &'a BTreeMap<String, Value>,
+    path: &[String],
+) -> Result<&'a Value, String> {
+    let mut parts = path.iter();
+    let first = parts.next().ok_or_else(|| "变量路径为空".to_string())?;
+    let mut current = vars
+        .get(first)
+        .ok_or_else(|| format!("变量不存在: {first}"))?;
+    let mut prefix = first.clone();
+    for part in parts {
+        let next_prefix = format!("{prefix}.{part}");
+        match current {
+            Value::Record(inner) => {
+                current = inner
+                    .get(part)
+                    .ok_or_else(|| format!("变量不存在: {next_prefix}"))?;
+            }
+            _ => return Err(format!("变量访问失败: {prefix} 不是 Record")),
+        }
+        prefix = next_prefix;
+    }
+    Ok(current)
+}
+
 /// 按字段路径取值：`.a.b` 先取 a，再在 a 的 Record 里取 b
 pub fn get_path<'a>(
     fields: &'a BTreeMap<String, Value>,
@@ -302,26 +386,38 @@ pub fn get_path<'a>(
     Ok(current)
 }
 
+/// 不带变量环境的求值便捷入口；生产代码一律用 `eval_with_vars`
+#[cfg(test)]
 pub fn eval(expr: &Expr, fields: &BTreeMap<String, Value>) -> Result<Value, String> {
+    eval_with_vars(expr, fields, &BTreeMap::new())
+}
+
+/// 带变量环境的求值：`.x` 永远看当前管道项 fields，`$x` 永远看会话变量表 vars
+pub fn eval_with_vars(
+    expr: &Expr,
+    fields: &BTreeMap<String, Value>,
+    vars: &BTreeMap<String, Value>,
+) -> Result<Value, String> {
     match expr {
         Expr::Field(path) => get_path(fields, path).cloned(),
+        Expr::Var(path) => get_var(vars, path).cloned(),
         Expr::Lit(v) => Ok(v.clone()),
-        Expr::Not(e) => Ok(Value::Bool(!as_bool(eval(e, fields)?)?)),
+        Expr::Not(e) => Ok(Value::Bool(!as_bool(eval_with_vars(e, fields, vars)?)?)),
         Expr::And(a, b) => {
-            if !as_bool(eval(a, fields)?)? {
+            if !as_bool(eval_with_vars(a, fields, vars)?)? {
                 return Ok(Value::Bool(false));
             }
-            Ok(Value::Bool(as_bool(eval(b, fields)?)?))
+            Ok(Value::Bool(as_bool(eval_with_vars(b, fields, vars)?)?))
         }
         Expr::Or(a, b) => {
-            if as_bool(eval(a, fields)?)? {
+            if as_bool(eval_with_vars(a, fields, vars)?)? {
                 return Ok(Value::Bool(true));
             }
-            Ok(Value::Bool(as_bool(eval(b, fields)?)?))
+            Ok(Value::Bool(as_bool(eval_with_vars(b, fields, vars)?)?))
         }
         Expr::Cmp { op, left, right } => {
-            let l = eval(left, fields)?;
-            let r = eval(right, fields)?;
+            let l = eval_with_vars(left, fields, vars)?;
+            let r = eval_with_vars(right, fields, vars)?;
             Ok(Value::Bool(compare(*op, &l, &r)?))
         }
     }
@@ -408,5 +504,77 @@ mod tests {
         assert!(parse_field_path(".a..b").is_err());
         assert!(parse_field_path(".").is_err());
         assert!(parse_field_path(".1a").is_err());
+    }
+
+    #[test]
+    fn variable_reference_reads_from_env() {
+        let ast = parse_expr(".size > $min").unwrap();
+        let f = fields(&[("size", Value::Int(20))]);
+        let vars = fields(&[("min", Value::Int(10))]);
+        assert_eq!(
+            eval_with_vars(&ast, &f, &vars).unwrap(),
+            Value::Bool(true)
+        );
+
+        let err = eval_with_vars(&parse_expr("$missing").unwrap(), &f, &vars).unwrap_err();
+        assert!(err.contains("变量不存在: missing"), "错误信息: {err}");
+        // 没传变量环境时（旧 eval）变量依然按“未定义”报错，而不是 Panic
+        assert!(eval(&parse_expr("$min").unwrap(), &f).is_err());
+    }
+
+    #[test]
+    fn variable_field_path_and_non_record_errors() {
+        let config = Value::Record(fields(&[("owner", Value::Str("kria".into()))]));
+        let vars = fields(&[("config", config)]);
+        let f = fields(&[]);
+        assert_eq!(
+            eval_with_vars(
+                &parse_expr("$config.owner == \"kria\"").unwrap(),
+                &f,
+                &vars
+            )
+            .unwrap(),
+            Value::Bool(true)
+        );
+        let missing = eval_with_vars(&parse_expr("$config.missing").unwrap(), &f, &vars)
+            .unwrap_err();
+        assert!(missing.contains("变量不存在: config.missing"));
+
+        let scalar = fields(&[("x", Value::Int(1))]);
+        let err = eval_with_vars(&parse_expr("$x.y").unwrap(), &f, &scalar).unwrap_err();
+        assert!(err.contains("不是 Record"), "错误信息: {err}");
+    }
+
+    #[test]
+    fn expression_strings_use_same_escapes_as_args() {
+        let f = fields(&[]);
+        let vars = fields(&[]);
+        assert_eq!(
+            eval_with_vars(&parse_expr("\"say \\\"hi\\\"\"").unwrap(), &f, &vars).unwrap(),
+            Value::Str("say \"hi\"".into())
+        );
+        assert_eq!(
+            eval_with_vars(&parse_expr("\"a\\\\b\"").unwrap(), &f, &vars).unwrap(),
+            Value::Str("a\\b".into())
+        );
+        // 其他反斜杠原样保留（兼容 Windows 路径）
+        assert_eq!(
+            eval_with_vars(&parse_expr("\"C:\\foo\"").unwrap(), &f, &vars).unwrap(),
+            Value::Str("C:\\foo".into())
+        );
+    }
+
+    #[test]
+    fn variable_syntax_requires_dollar_and_valid_segments() {
+        assert!(parse_expr("$").is_err());
+        assert!(parse_expr("$1x").is_err());
+        assert!(parse_expr("$a..b").is_err());
+        assert_eq!(
+            parse_var_path("$a.b").unwrap(),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        assert!(parse_var_path("a.b").is_err());
+        assert!(parse_var_path("$").is_err());
+        assert!(parse_var_path("$a.").is_err());
     }
 }

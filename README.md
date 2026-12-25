@@ -11,6 +11,7 @@
 | 命令 / 算子 | 说明 | 示例 |
 | :--- | :--- | :--- |
 | `fs.list [path]` | 惰性列出目录项，默认当前目录 `.`；名称横向输出，目录带 `/` 后缀 | `fs.list`、`fs.list src` |
+| `fs.read <path>` | 读取一个 UTF-8 文本文件，产出单个 `Str` 项 | `fs.read README.md` |
 | `fs.stat <path...>` | 输出一个或多个路径的全部字段块 | `fs.stat Cargo.toml src` |
 | `cd [path]` | 切换当前目录并重新探测项目根，默认回到用户主目录 | `cd src`、`cd` |
 | `pwd` | 输出当前工作目录的绝对路径 | `pwd` |
@@ -21,12 +22,16 @@
 | `pick .f1 .f2 ...` | 投影所选字段，产出普通 Record（不自动保留 `type_tag`） | `fs.list \| pick .name .size` |
 | `get .field` | 逐项取出字段值作为新的流项 | `fs.list \| get .name` |
 | `sort-by .field [--desc]` | 按字段稳定排序，`--desc` 降序 | `fs.list \| sort-by .size --desc` |
+| `text.lines [字符串]` | 无参数：拆管道里的 Str；有参数：直接拆该字符串 | `fs.read README.md \| text.lines` |
+| `run <program> <args...>` | 直接起外部程序（不经 shell），产出 `command.result` | `run git --version` |
+| `let name = ...` | 定义会话变量（行首**语句**，不进管道） | `let minSize = 1024` |
+| `vars list` / `vars get <name>` / `vars clear` | 列出 / 取一个 / 清空会话变量 | `vars get minSize` |
 | `exit` | 退出 REPL | `exit` |
 
 ### 管道与惰性流
 
 - 阶段之间用 `|` 连接，`fs.list` 产出的目录项是惰性迭代器：每拉取一项才读取目录项并构造对象。
-- `filter` / `take` / `pick` / `get` 是惰性适配器，拉一项处理一项；`stat` 只改变渲染模式，不物化整包数据。
+- `filter` / `take` / `pick` / `get` / `text.lines` 是惰性适配器，拉一项处理一项；`stat` 只改变渲染模式，不物化整包数据。
 - `count` / `sort-by` 是障碍算子：必须收齐上游才能给出结果；`take <n>` 凑够 n 项即短路，不再拉取后面的项。
 - 管道内传递的是 `Value` 对象，不经过文本序列化。
 
@@ -42,7 +47,42 @@
 - `sort-by .field [--desc]`：稳定排序；升序时 `Null` 排最前、降序时排最后（`null` 可与非空键混排）；
   非空键必须同属 `Int` / `Str` / `Bool` 之一，类型不一致即报错。`--desc` 可写在字段前后。
 - 渲染模式以最后产出数据的阶段为准：`pick` → `Fields`，`count` / `get` → `Name`（标量输出），
-  `filter` / `sort-by` / `take` 不改变模式。
+  `filter` / `sort-by` / `take` 不改变模式；`run` / `vars list` / `text.lines` / `fs.read` 的类型见以下各节。
+
+### 会话变量：`let` / `$变量` / `vars`
+
+- `let name = rhs` 只识别为行首语句（`let` 后面必须是空白或行尾；管道里的 `let` 不算）。
+- rhs 先按值表达式尝试：字面量、比较、`$变量`（如 `let min = 10`、`let copy = $min`、`let ok = $min > 5`）；
+  表达式解析失败才按管道解析（如 `let files = fs.list src | filter { .size > 100 }`）。
+- 表达式绑定单个 `Value`。管道 rhs 是 eager 边界：收齐全部流项后，0 项 → `List([])`、1 项 → 该项本身、
+  n 项 → `Value::List`。任何 Err（项错误或 fatal）都会让本次绑定失败：旧值保持不变，收到的 Err 照常输出。
+- `$name` 可用在 `filter` / `stat` 条件表达式中，`$config.owner` 会在 Record 里继续下钻；未定义变量报错。
+- `$name` 也可作为管道最开头的来源：值为 `List` 时逐项展开，其他值作为单个项发出；不能在管道中间、
+  不能带参数。例如 `$files | pick .name | take 5`。
+- `vars list`：每个变量产出一条 `Record { name, value }`（按变量名排序；没有变量时无输出）；
+  `vars get <name[.path]>`（也接受 `$name` 写法）取一个值；`vars clear` 清空。
+- 只有一层作用域，同名 `let` 覆盖；`cd` 不清变量。本地 REPL 一份变量表；daemon 的变量在会话 Context 里，
+  跨多次 `exec` 保持（`--attach` 与 `--agent` 共享）。
+
+### 文本：`fs.read` 与 `text.lines`
+
+- `fs.read <path>`：读一个 UTF-8 文本文件，产出单个 `Str`（保留原始换行）。打不开或不是合法 UTF-8
+  是**源项 I/O 错误**（item），消息以 `fs.read: <path>:` 开头；不是二进制/大文件分块 API。
+- `text.lines`：无参数时消费管道输入，每个 `Str` 用 Rust `str::lines()` 拆成多个 `Str` 流项
+  （`\n` / `\r\n` 都算换行；空串不产出，末尾换行不产生额外空行）；有恰好一个字符串参数时直接拆该参数
+  （作为来源，忽略上游）；多于一个参数报错。上游 Err 透传，非 Str 输入是 fatal。
+
+### 外部命令：`run`
+
+- `run <program> <args...>`：用 `std::process::Command` 直接起子进程，**不经过 shell**；参数逐个传入，
+  stdin 关闭（null），继承当前环境变量和 cwd，同步等待并捕获 stdout/stderr。
+- 产出单个 `type_tag: "command.result"` 的 Record，字段：`program: Str`、`args: List<Str>`、
+  `exit_code: Int | Null`（被信号终止时为 Null）、`success: Bool`、`stdout: Str`、`stderr: Str`、
+  `duration_ms: Int`。stdout/stderr 用 lossy UTF-8 转成文本。
+- **非零退出码不是错误**：照常产出 `command.result`，看 `.success` 与 `.exit_code`。
+  只有进程起不来（找不到程序等）才是源项 I/O 错误（item）。`run` 是来源；mode 为 Fields。
+- 目前没有超时/取消，不支持交互式程序；安全分级还没实现（`run` 会直接执行程序）。
+  Kria 会话变量不会自动变成子进程的 OS 环境变量。
 
 ### 流错误语义
 
@@ -87,6 +127,7 @@
 `filter` / `stat` 的 `{ ... }` 块支持：
 
 - 字段访问：必须写 `.type`、`.size`；嵌套路径 `.owner.name` 先在当前项取 `owner` 再取 `name`
+- 变量引用 `$name` / `$config.owner`（见「会话变量」一节）；`$` 开头必须是合法变量名
 - 字面量：整数、双引号字符串、`true` / `false`、`null`、PascalCase 枚举标签（如 `File` 被解析为字符串 `"File"`）
 - 比较：`==` `!=` `<` `<=` `>` `>=`
 - 逻辑：`&&`、`||`、`!`，以及圆括号
@@ -96,14 +137,16 @@ Null 比较语义：`null == null` 为真；涉及 `Null` 的大小比较一律�
 ### 路径与引号
 
 - 参数识别为 `Word` / `Path` / `Quoted` / `Block` 四类，路径形态支持 POSIX 与 Windows 风格。
-- 双引号内仅 `\"` 与 `\\` 为转义，其余反斜杠原样保留（兼容 `"C:\foo"` 等 Windows 路径）。
+- 双引号内仅 `\"` 与 `\\` 为转义，其余反斜杠原样保留（兼容 `"C:\foo"` 等 Windows 路径）；
+  表达式 / `let` 的字符串字面量也遵循同一规则。
 
 ## 尚未实现（规划中的 P0 子集）
 
-- 语句：`let name = expr`、`vars list/get/clear`
-- 命令：`fs.read`、`fs.write`、`fs.delete`、`fs.mkdir`
-- 值类型与语法：`Float`、`Bytes`、`List`、`Table`、带单位大小（`1MiB`）、算术、`if/else`、`$变量` 引用等
-- External Batch：`run <program> <args...>`
+- 写入类命令：`fs.write`、`fs.delete`、`fs.mkdir`
+- 值类型与语法：`Float`、`Bytes`、`Table`、`List` 字面量、带单位大小（`1MiB`）、算术、`if/else`、
+  字符串插值、`$变量` 出现在算子参数里（如 `take $n`）等
+- 其他命令：`process.*`、`sys.*`、`net.*`、`text.grep` 等
+- `run` 的超时/取消/流式输出；交互式 PTY 程序；Security 分级与确认流程
 
 ## 构建与运行
 
@@ -141,15 +184,29 @@ name           main.rs
 type           File
 ...
 > fs.list src | sort-by .size --desc | pick .name .size | take 2
-name           ops.rs
-size           31034
 name           pipeline.rs
-size           19605
+size           46222
+name           ops.rs
+size           35254
+```
+
+变量、读取文本与外部命令：
+
+```text
+> let minSize = 50
+> fs.list src | filter { .size > $minSize } | sort-by .size --desc | pick .name .size | take 1
+name           pipeline.rs
+size           46222
+> let text = fs.read README.md
+> $text | text.lines | take 1
+# Kria-Terminal
+> run powershell.exe -NoProfile -NonInteractive -Command "Write-Output hello" | get .stdout
+hello
 ```
 
 ## 会话与 Agent 入口
 
-会话（Session）是常驻实体：启动后待机，持有自己的 cwd 与项目根；人（`--attach`）与 Agent（`--agent`）可以挂到同一个会话上，共享状态。会话元数据写在 `~/.kria/sessions/<id>.json`（可用环境变量 `KRIA_SESSION_DIR` 覆盖目录）。
+会话（Session）是常驻实体：启动后待机，持有自己的 cwd、项目根与会话变量；人（`--attach`）与 Agent（`--agent`）可以挂到同一个会话上，共享状态（包括 `let` 定义的变量）。会话元数据写在 `~/.kria/sessions/<id>.json`（可用环境变量 `KRIA_SESSION_DIR` 覆盖目录）。
 
 ### 启动常驻会话
 
@@ -209,13 +266,14 @@ printf '{"cmd":"list"}\n' | ./target/debug/kria-terminal.exe --agent
 | `src/main.rs` | CLI 参数与入口分派（`--new` / `--list` / `--attach` / `--agent` / 本地 REPL） |
 | `src/syntax.rs` | 阶段切分与参数分词（`Stage` / `Arg`） |
 | `src/path.rs` | 跨平台路径形态识别 |
-| `src/value.rs` | `Value` 对象模型、`Stream`、比较语义、`to_json` |
-| `src/expr.rs` | 条件表达式词法、语法与求值；字段路径解析（`parse_field_path` / `get_path`） |
-| `src/context.rs` | 会话上下文、项目根探测 |
-| `src/fs_cmd.rs` | `fs.list` / `fs.stat` 实现与本地时间格式化 |
-| `src/ops.rs` | `filter` / `take` / `count` / `pick` / `get` / `sort-by` 算子 |
-| `src/pipeline.rs` | `execute_pipeline` 执行层、渲染模式扫描、`run_pipeline` 薄壳 |
+| `src/value.rs` | `Value` 对象模型（含 `List`）、`Stream`、`StreamError`、比较语义、`to_json` |
+| `src/expr.rs` | 条件表达式词法、语法与求值；`.field` / `$变量` 路径解析（`parse_field_path` / `parse_var_path` / `get_path` / `get_var`） |
+| `src/context.rs` | 会话上下文 `Context { project_root, vars }`、项目根探测 |
+| `src/fs_cmd.rs` | `fs.list` / `fs.stat` / `fs.read` 实现与本地时间格式化 |
+| `src/ops.rs` | `filter` / `take` / `count` / `pick` / `get` / `sort-by` / `text.lines` 算子 |
+| `src/pipeline.rs` | `execute_input` 语句级入口（`let` 与管道）、`execute_pipeline` 分派、渲染模式扫描、`run_input` |
 | `src/render.rs` | 三种渲染模式（`Name` / `Detail` / `Fields`） |
+| `src/run_cmd.rs` | `run` 外部批处理：直接起子进程，产出 `command.result` |
 | `src/session.rs` | `SessionMeta` / 注册表读写 / `Session`（当前只持有 `Context`） |
 | `src/protocol.rs` | Agent JSON Lines 协议（`Request` / `Response`）与本地 IPC 端点名 |
 | `src/ipc.rs` | 本地进程间通信：Windows 命名管道 / Unix socket |
@@ -225,7 +283,8 @@ printf '{"cmd":"list"}\n' | ./target/debug/kria-terminal.exe --agent
 
 ## 测试
 
-单元测试写在模块内部（`#[cfg(test)] mod tests`）：表达式字段规则、各算子的惰性/错误语义、
+单元测试写在模块内部（`#[cfg(test)] mod tests`）：表达式字段/变量规则、各算子的惰性/错误语义、
+`let` / `vars` 与语句级入口、`fs.read` / `text.lines`、`run` 的字段与退出码语义、
 管线分派与渲染模式、客户端字段块格式化、路径形态，以及临时目录上的端到端管线。
 跑全部测试用 `cargo test`（crate 是 bin-only，不要加 `--lib` / `--bin`）。
 

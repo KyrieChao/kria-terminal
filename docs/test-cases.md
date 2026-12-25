@@ -2,8 +2,8 @@
 
 每条命令的典型用法与预期输出。前置条件：在项目根 `D:\Work\WorkPlan\rust\kria\Terminal` 下执行，`kria-terminal` 指向 `target/debug/kria-terminal.exe`（或加入 PATH）。
 
-> 最近同步：2026-12-25（字段必须写 `.field` + P0 算子 `take` / `count` / `pick` / `get` / `sort-by`）。
-> 输出中的时间戳、文件大小、会话 id、pid 随环境会变。新增算子的手工用例见第 10 节。
+> 最近同步：2026-12-25（字段必须写 `.field` + P0 算子 + `let` / `vars` / `fs.read` / `text.lines` / `run`）。
+> 输出中的时间戳、文件大小、会话 id、pid 随环境会变。新增算子的手工用例见第 10、11 节。
 
 ## 1. 本地 REPL（无参数）
 
@@ -28,7 +28,7 @@ D:\Work\WorkPlan\rust\kria\Terminal
 
 ```text
 > fs.list src
-client.rs  context.rs  daemon.rs  expr.rs  fs_cmd.rs  ipc.rs  main.rs  ops.rs  path.rs  pipeline.rs  protocol.rs  render.rs  session.rs  syntax.rs  test_support.rs  value.rs
+client.rs  context.rs  daemon.rs  expr.rs  fs_cmd.rs  ipc.rs  main.rs  ops.rs  path.rs  pipeline.rs  protocol.rs  render.rs  run_cmd.rs  session.rs  syntax.rs  test_support.rs  value.rs
 ```
 
 ## 3. `fs.stat <path...>`
@@ -244,15 +244,15 @@ printf 'fs.list\nfs.list | stat { .type == Dir }\nfs.stat Cargo.toml\npwd\nexit\
 
 ## 10. P0 算子（take / count / pick / get / sort-by）
 
-以下对应当前 `src/` 目录（16 个源文件）；文件大小与 `fs.list` 枚举顺序随代码变化，升/降序断言以字段值为准。
+以下对应当前 `src/` 目录（17 个源文件）；文件大小与 `fs.list` 枚举顺序随代码变化，升/降序断言以字段值为准。
 
 | 案例 | 输入 | 预期 |
 | :--- | :--- | :--- |
 | take 短路 | `fs.list src \| take 2` | 只输出前两个名字（顺序由目录枚举决定） |
 | take 0 | `fs.list src \| take 0` | 无输出 |
 | 非法 take | `fs.list src \| take abc` | stderr: `错误: take 需要非负整数: abc` |
-| count | `fs.list src \| count` | 输出一个整数（当前为 `16`） |
-| pick | `fs.list src \| filter { .type == File } \| sort-by .size --desc \| pick .name .size \| take 2` | 两段只含 `name` / `size` 的字段块（没有 `type_tag`）；当前第一段是 `ops.rs`、`pipeline.rs` |
+| count | `fs.list src \| count` | 输出一个整数（当前为 `17`） |
+| pick | `fs.list src \| filter { .type == File } \| sort-by .size --desc \| pick .name .size \| take 2` | 两段只含 `name` / `size` 的字段块（没有 `type_tag`）；当前第一段是 `pipeline.rs`、`ops.rs` |
 | get | `fs.list src \| get .name \| take 2` | 两个名字各占一行（标量输出不带 `Str(...)` 调试外衣） |
 | sort-by 升序 | `fs.list src \| sort-by .name \| get .name \| take 3` | `client.rs`、`context.rs`、`daemon.rs` |
 | sort-by 降序 | `fs.list src \| sort-by --desc .name \| get .name \| take 3` | 与上行相反顺序的前三个 |
@@ -261,3 +261,45 @@ printf 'fs.list\nfs.list | stat { .type == Dir }\nfs.stat Cargo.toml\npwd\nexit\
 | 裸字段（filter） | `fs.list src \| filter { type == File }` | stderr: `错误: 字段必须写 .type 形式：不接受裸标识符` |
 
 `sort-by` 的混合类型、空流、`Null` 位置、稳定性与 `take` 的真实短路由 `cargo test ops` 覆盖（构造的内存流无法从 CLI 造字面量数据）。
+
+## 11. 变量、读取文本与外部命令
+
+### 11.1 `let` / `$变量` / `vars`
+
+| 案例 | 输入 | 预期 |
+| :--- | :--- | :--- |
+| 标量变量 | `let minSize = 50`，然后 `vars get minSize` | 前者无输出；后者输出 `50` |
+| 条件里用变量 | `fs.list src \| filter { .size > $minSize } \| get .name` | 只列出大于 minSize 字节的源文件 |
+| 管道结果绑定 | `let names = fs.list src \| get .name \| take 2`，然后 `$names \| count` | 前者无输出、`names` 是 `List<Str>`（有 2 项）；后者输出 `2` |
+| 单项结果不是 List | `let first = fs.stat Cargo.toml`，然后 `$first.name` | 变量直接是 `fs.entry` Record；`$first.name` 输出 `Cargo.toml` |
+| 变量作来源 | `$names` | 逐项输出两个名字（每项一行） |
+| 列出变量 | `vars list` | 每个变量一段字段块：`name` / `value`（`value` 为 List 时显示紧凑 JSON） |
+| 清零 | `vars clear`，然后 `vars list` | 前者无输出；后者也无输出 |
+| 未定义变量 | `let x = $missing` | stderr: `错误: 变量不存在: missing`；旧值（若已有同名变量）保持不变 |
+| 非法 let | `let 1x = 1`、`let x =` | stderr: `错误: let: 非法变量名: 1x` / `错误: let 语法: 等号右侧不能为空` |
+
+`let` 行首语句的管道右侧是 eager：`let none = fs.list src | filter { .size > 999999 }` 绑定 `List([])`；
+`let bad = fs.list src | filter { .size == "abc" }` 出错时不绑定。
+
+### 11.2 `fs.read` / `text.lines`
+
+| 案例 | 输入 | 预期 |
+| :--- | :--- | :--- |
+| 读文本 | `fs.read README.md \| take 1` | 一个 Str 项（整文件内容，含换行；`take` 不拆内容） |
+| 按行 | `fs.read README.md \| text.lines \| take 1` | `# Kria-Terminal`（空行成为空 Str 项；末尾换行不产生额外项） |
+| 变量里读文件 | `let text = fs.read README.md`，然后 `$text \| text.lines \| take 1` | 同上；`text` 是单个 Str（不是一个元素的 List） |
+| 按行参数 | `text.lines "only one line"` | 输出 `only one line`（参数形式直接拆该字符串） |
+| 打不开 | `fs.read nope.txt` | stderr: `错误: fs.read: nope.txt: ...`（item 错误，可继续） |
+| 非字符串输入 | `fs.list src \| text.lines` | stderr: `错误: text.lines: 输入不是 Str: ...`（fatal，停流） |
+
+### 11.3 `run`
+
+| 案例 | 输入 | 预期 |
+| :--- | :--- | :--- |
+| 成功 | `run powershell.exe -NoProfile -NonInteractive -Command "Write-Output hello" \| get .stdout` | 输出 `hello`（Unix 把程序/参数换成 `sh -c "printf hello"`） |
+| 退出码非零 | `run powershell.exe -NoProfile -NonInteractive -Command "exit 3" \| pick .exit_code .success` | `exit_code 3`、`success false`；`ok:true`，不是 Err |
+| 起不来 | `run no-such-program-xyz` | stderr: `错误: run: no-such-program-xyz: ...`（item 错误） |
+| 缺程序名 | `run` | stderr: `错误: run 需要程序名` |
+
+Windows 上本项目环境的 `cmd.exe` 启动时会多打印一行 `Invalid macro definition.`（是机器环境问题，不是 `run` 的输出处理），
+所以手工用例用 `powershell.exe`；`run` 本身只负责直接起进程并捕获它的 stdout/stderr。

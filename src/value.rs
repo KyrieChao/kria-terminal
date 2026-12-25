@@ -8,6 +8,7 @@ pub enum Value {
     Bool(bool),
     Int(i64),
     Str(String),
+    List(Vec<Value>),
     Record(BTreeMap<String, Value>),
 }
 
@@ -18,6 +19,7 @@ impl Value {
             Value::Bool(b) => Json::Bool(*b),
             Value::Int(n) => Json::from(*n),
             Value::Str(s) => Json::String(s.clone()),
+            Value::List(items) => Json::Array(items.iter().map(Value::to_json).collect()),
             Value::Record(f) => {
                 let mut map = Map::new();
                 for (k, v) in f {
@@ -27,7 +29,21 @@ impl Value {
             }
         }
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_to_json_is_array() {
+        let v = Value::List(vec![
+            Value::Int(1),
+            Value::Str("a".into()),
+            Value::List(vec![Value::Bool(true)]),
+        ]);
+        assert_eq!(v.to_json(), serde_json::json!([1, "a", [true]]));
+    }
 }
 
 /// 流项错误。必须带上“能不能继续”的类别，下游障碍算子才分得清：

@@ -13,6 +13,7 @@ mod path;
 mod pipeline;
 mod protocol;
 mod render;
+mod run_cmd;
 mod session;
 mod syntax;
 #[cfg(test)]
@@ -92,8 +93,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 if input == "exit" {
                     break;
                 }
-                let stages = syntax::parse(input);
-                if let Err(e) = pipeline::run_pipeline(stages, &mut ctx) {
+                if let Err(e) = pipeline::run_input(input, &mut ctx) {
                     eprintln!("错误: {e}");
                 }
             }

@@ -8,7 +8,8 @@
 - 领域对象是带 `type_tag` 的 `Record`，字段扁平化。
 - 字段引用 `.field`，变量引用 `$var`，枚举 `PascalCase`，不靠上下文猜。
 - Security 分级：`safe`（直接执行）/ `dangerous`（人工确认）/ `destructive`（强制人工确认）。
-- 当前已实现的算子语义与错误语义以 `README.md` 为准（`pick` 的投影是普通 Record，不自动保留 `type_tag`；显式选 `.type_tag` 时照常保留）。
+- 当前已实现的语义以 `README.md` 为准（`pick` 的投影是普通 Record，不自动保留 `type_tag`；显式选 `.type_tag` 时照常保留）。
+  已实现范围包括本文件的 `fs.read`、`let` / `vars`、`run`、`text.lines`，以及全部 P0 算子；其余命令仍是规划。
 
 ---
 
@@ -151,7 +152,7 @@
 | `count` | 障碍算子：计数（只数 `Ok` 项），产出 `Int` |
 | `get .field` | 逐项取字段值作为新的流项 |
 
-已实现算子（`filter` / `take` / `count` / `pick` / `get` / `sort-by`）的详细语义见 `README.md`「算子语义」「流错误语义」两节。字段引用必须写 `.field`（支持 `.a.b`），裸标识符报错。
+已实现算子（`filter` / `take` / `count` / `pick` / `get` / `sort-by` / `text.lines`）的详细语义见 `README.md`「算子语义」「流错误语义」两节。字段引用必须写 `.field`（支持 `.a.b`），裸标识符报错。
 
 ### 变量
 
@@ -162,19 +163,29 @@
 | `vars get <name>` | 取单个会话变量 |
 | `vars clear` | 清空会话变量 |
 
+已实现。`let` 是行首语句：rhs 先试值表达式（字面量 / `$变量` / 比较），否则按管道 eager 收齐；
+管道 0 项 → `List([])`、1 项 → 该项本身、多项 → `Value::List`；任何 Err 不绑定且旧值保持。
+表达式里可用 `$name` / `$config.owner`；`$name` 也可作管道开头来源（List 逐项展开）。
+`vars list` 每个变量产出一条 `Record { name, value }`；`vars get` 支持 `name[.path]`（或 `$name`）。
+变量只在 Kria 会话内（本地 REPL 一份；daemon 的 `Context` 跨 `exec` 保持），不进入子进程环境。
+
 ### 外部出口
 
 | 命令 | 优先级 | 作用 | 输出 |
 | :--- | :--- | :--- | :--- |
 | `run <program> <args...>` | P1 | External Batch：起子进程（不走 shell 拼接） | `command.result` |
 
-`command.result`：`program`、`args`、`exit_code`、`success`、`stdout`、`stderr`、`duration_ms`。
+`command.result` 已实现。字段：`type_tag`、`program`、`args: List<Str>`、`exit_code: Int | Null`（被信号终止时为 Null）、
+`success: Bool`、`stdout: Str`、`stderr: Str`（lossy UTF-8）、`duration_ms: Int`。
+直接 `Command` 子进程、不经过 shell，stdin 为 null，继承 env/cwd。**非零退出码不是 Err**（看 `success` / `exit_code`）；
+只有进程起不来才是源项 I/O 错误（item）。无超时、无安全分级确认。
 
 ### `text.*`（文本处理）
 
 | 命令 | 优先级 | 作用 | 输出 |
 | :--- | :--- | :--- | :--- |
 | `text.grep --pattern <p> --in <paths>` | P1 | 找匹配行 | `List<text.match>` |
-| `text.lines <string>` | P1 | 按行拆 | `List<Str>` |
+| `text.lines [字符串]` | P1 | 按行拆（无参数拆管道里的 Str；有参数拆该字符串）；已实现 | `Stream<Str>` |
 
 `text.match`：`path`、`line_no`、`line`。
+`text.lines` 用 Rust `str::lines()`：空串不产出、末尾换行不产生额外空行；非 Str 输入是 fatal。

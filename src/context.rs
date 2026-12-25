@@ -1,4 +1,7 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+use crate::value::Value;
 
 /// 项目根探测：显式项目文件（.kria_terminal.toml）优先，其次启发式标记，最后回退 start
 fn find_project_root(start: &Path) -> PathBuf {
@@ -30,6 +33,8 @@ fn find_project_root(start: &Path) -> PathBuf {
 /// 会话执行上下文：项目根只解析一次并缓存，命令只消费结果不自己探测
 pub struct Context {
     pub project_root: PathBuf,
+    /// 会话变量（`let` 定义）；只在 Kria 内部可见，不传给子进程
+    pub vars: BTreeMap<String, Value>,
 }
 
 impl Context {
@@ -37,6 +42,7 @@ impl Context {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         Context {
             project_root: find_project_root(&cwd),
+            vars: BTreeMap::new(),
         }
     }
 

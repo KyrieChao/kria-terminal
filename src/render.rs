@@ -136,7 +136,8 @@ fn scalar_text(v: &Value) -> String {
         Value::Int(n) => n.to_string(),
         Value::Bool(b) => b.to_string(),
         Value::Null => "null".to_string(),
-        Value::Record(_) => serde_json::to_string(&v.to_json())
+        // 列表与嵌套对象在 Fields 里退化为紧凑 JSON，保证内容不丢
+        Value::List(_) | Value::Record(_) => serde_json::to_string(&v.to_json())
             .unwrap_or_else(|_| "-".to_string()),
     }
 }

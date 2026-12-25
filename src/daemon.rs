@@ -5,10 +5,9 @@ use std::sync::{Arc, Mutex};
 use serde_json::json;
 
 use crate::context::Context;
-use crate::pipeline::{execute_pipeline, scan_render_mode};
+use crate::pipeline::execute_input;
 use crate::protocol::{Request, Response, endpoint_for, values_to_json};
 use crate::session::{Session, SessionMeta, new_id, save_meta};
-use crate::syntax;
 
 /// 启动 daemon：创建会话、注册元数据、监听本地连接，直到进程被终止
 pub fn run_session(label: String, tags: Vec<String>, cwd: Option<String>) -> Result<(), String> {
@@ -89,11 +88,7 @@ fn attach_session(id: &str) -> Response {
 }
 
 fn exec_in_session(id: &str, input: &str, session: &Arc<Mutex<Session>>) -> Response {
-    // 文本命令复用同一条 parser → execute_pipeline 管线，与人类入口共用执行引擎
-    let stages = syntax::parse(input);
-    if stages.is_empty() {
-        return Response::err("空命令");
-    }
+    // 文本命令复用同一条语句级入口，与人类 REPL 共用执行引擎（含 let / 变量 / 管道）
     let mut guard = match session.lock() {
         Ok(g) => g,
         Err(_) => return Response::err("会话状态锁已损坏"),
@@ -101,11 +96,12 @@ fn exec_in_session(id: &str, input: &str, session: &Arc<Mutex<Session>>) -> Resp
 
     // daemon 自身即会话持有者；id 不匹配时拒绝，保证 Agent 挂载到正确会话
     let _ = id;
-    let mode = scan_render_mode(&stages);
-    let stream = match execute_pipeline(stages, &mut guard.context) {
-        Ok(s) => s,
+    let execution = match execute_input(input, &mut guard.context) {
+        Ok(e) => e,
         Err(e) => return Response::err(e),
     };
+    let mode = execution.mode;
+    let stream = execution.stream;
 
     let mut items = Vec::new();
     let mut errors = Vec::new();

@@ -9,13 +9,19 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use crate::expr::{Expr, eval};
+use crate::expr::{Expr, eval_with_vars};
 use crate::value::{Stream, StreamError, Value};
 
 /// 过滤算子：对每个 Record 求值条件，true 才放行（惰性，拉一个判一个）
 /// 程序性错误（类型不匹配、非 Record）中止流：产出该错误后不再等待后续项
-pub fn filter_stream(input: Stream, expr: Expr, cmd: &str) -> Stream {
+pub fn filter_stream(
+    input: Stream,
+    expr: Expr,
+    cmd: &str,
+    vars: &BTreeMap<String, Value>,
+) -> Stream {
     let cmd = cmd.to_string();
+    let vars = vars.clone();
     let mut input = input;
     let mut stopped = false;
     Box::new(std::iter::from_fn(move || {
@@ -31,7 +37,7 @@ pub fn filter_stream(input: Stream, expr: Expr, cmd: &str) -> Stream {
                     }
                     return Some(Err(e));
                 }
-                Ok(Value::Record(fields)) => match eval(&expr, &fields) {
+                Ok(Value::Record(fields)) => match eval_with_vars(&expr, &fields, &vars) {
                     Ok(Value::Bool(true)) => return Some(Ok(Value::Record(fields))),
                     Ok(Value::Bool(false)) => continue,
                     Ok(other) => {
@@ -186,6 +192,40 @@ pub fn get_stream(mut input: Stream, field: Vec<String>) -> Stream {
                 Some(Err(StreamError::fatal(format!(
                     "get: 输入不是 Record: {other:?}"
                 ))))
+            }
+        }
+    }))
+}
+
+/// 按行拆分（逐项惰性）：每个输入 Str 用 Rust `str::lines()` 拆成多个 Str 项。
+/// 空串不产出；末尾换行不产生额外空行；上游 Err 透传；非 Str 输入是 fatal。
+pub fn lines_stream(mut input: Stream) -> Stream {
+    let mut pending: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut stopped = false;
+    Box::new(std::iter::from_fn(move || {
+        if stopped {
+            return None;
+        }
+        loop {
+            if let Some(line) = pending.pop_front() {
+                return Some(Ok(Value::Str(line)));
+            }
+            match input.next()? {
+                Err(e) => {
+                    if e.fatal {
+                        stopped = true;
+                    }
+                    return Some(Err(e));
+                }
+                Ok(Value::Str(text)) => {
+                    pending.extend(text.lines().map(str::to_string));
+                }
+                Ok(other) => {
+                    stopped = true;
+                    return Some(Err(StreamError::fatal(format!(
+                        "text.lines: 输入不是 Str: {other:?}"
+                    ))));
+                }
             }
         }
     }))
@@ -356,6 +396,7 @@ mod tests {
             input,
             parse_expr(".size > 10").unwrap(),
             "filter",
+            &BTreeMap::new(),
         ));
         assert_eq!(out.len(), 1, "求值错误后不应再产出后续项");
         let err = out[0].as_ref().unwrap_err();
@@ -376,6 +417,7 @@ mod tests {
             input,
             parse_expr(".size > 10").unwrap(),
             "filter",
+            &BTreeMap::new(),
         ));
         assert_eq!(out.len(), 2);
         assert_eq!(out[0], Err(StreamError::item("读取失败")));
@@ -397,6 +439,7 @@ mod tests {
             input,
             parse_expr(".size > 10").unwrap(),
             "filter",
+            &BTreeMap::new(),
         ));
         assert_eq!(out.len(), 1, "fatal 之后不能再放行任何项");
         assert!(out[0].as_ref().unwrap_err().fatal);
@@ -422,6 +465,7 @@ mod tests {
             input,
             parse_expr(".size > 10").unwrap(),
             "filter",
+            &BTreeMap::new(),
         ));
         assert_eq!(out.len(), 1);
         assert!(out[0].as_ref().unwrap_err().message.contains("不是 Record"));
@@ -789,7 +833,12 @@ mod tests {
             rec(&[("size", Value::Str("bad".into()))]),
             rec(&[("size", Value::Int(30))]),
         ]);
-        let filtered = filter_stream(input, parse_expr(".size > 10").unwrap(), "filter");
+        let filtered = filter_stream(
+            input,
+            parse_expr(".size > 10").unwrap(),
+            "filter",
+            &BTreeMap::new(),
+        );
         let out = collect(count_stream(filtered));
         assert_eq!(out.len(), 1, "上游求值错误后 count 不应再产出计数: {out:?}");
         assert!(out[0].is_err());
@@ -802,7 +851,12 @@ mod tests {
             rec(&[("size", Value::Str("bad".into()))]),
             rec(&[("size", Value::Int(30))]),
         ]);
-        let filtered = filter_stream(input, parse_expr(".size > 10").unwrap(), "filter");
+        let filtered = filter_stream(
+            input,
+            parse_expr(".size > 10").unwrap(),
+            "filter",
+            &BTreeMap::new(),
+        );
         let out = collect(sort_by_stream(filtered, field_path(".size"), false));
         assert_eq!(
             out.len(),
@@ -857,5 +911,87 @@ mod tests {
         assert_eq!(sorted.len(), 2, "不能产出排序结果: {sorted:?}");
         assert_eq!(sorted[0], Err(StreamError::item("io-1")));
         assert!(sorted[1].as_ref().unwrap_err().fatal);
+    }
+
+    #[test]
+    fn filter_reads_variable_environment() {
+        let mut vars: BTreeMap<String, Value> = BTreeMap::new();
+        vars.insert("min".to_string(), Value::Int(10));
+        let input = ok_stream(vec![
+            rec(&[("size", Value::Int(20))]),
+            rec(&[("size", Value::Int(5))]),
+        ]);
+        let out = collect(filter_stream(
+            input,
+            parse_expr(".size > $min").unwrap(),
+            "filter",
+            &vars,
+        ));
+        assert_eq!(out, vec![Ok(rec(&[("size", Value::Int(20))]))]);
+    }
+
+    #[test]
+    fn lines_stream_splits_and_ignores_trailing_newline() {
+        let input = ok_stream(vec![
+            Value::Str("a\nb\n".into()),
+            Value::Str(String::new()),
+            Value::Str("c\r\nd\n\ne".into()),
+        ]);
+        let out = collect(lines_stream(input));
+        assert_eq!(
+            out,
+            vec![
+                Ok(Value::Str("a".into())),
+                Ok(Value::Str("b".into())),
+                Ok(Value::Str("c".into())),
+                Ok(Value::Str("d".into())),
+                Ok(Value::Str(String::new())),
+                Ok(Value::Str("e".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn lines_stream_rejects_non_str_and_stops() {
+        let input = ok_stream(vec![
+            Value::Str("x\ny".into()),
+            Value::Int(1),
+            Value::Str("z".into()),
+        ]);
+        let out = collect(lines_stream(input));
+        assert_eq!(out.len(), 3);
+        assert!(out[0].is_ok() && out[1].is_ok());
+        let err = out[2].as_ref().unwrap_err();
+        assert!(err.fatal);
+        assert!(err.message.contains("text.lines"));
+    }
+
+    #[test]
+    fn lines_stream_passes_item_errors_then_continues() {
+        let input: Stream = Box::new(
+            vec![
+                Err(StreamError::item("io-read-fail")),
+                Ok(Value::Str("a\nb".into())),
+            ]
+            .into_iter(),
+        );
+        let out = collect(lines_stream(input));
+        assert_eq!(out[0], Err(StreamError::item("io-read-fail")));
+        assert_eq!(out[1], Ok(Value::Str("a".into())));
+        assert_eq!(out[2], Ok(Value::Str("b".into())));
+    }
+
+    #[test]
+    fn lines_stream_stops_on_upstream_fatal() {
+        let input: Stream = Box::new(
+            vec![
+                Err(StreamError::fatal("boom")),
+                Ok(Value::Str("never".into())),
+            ]
+            .into_iter(),
+        );
+        let out = collect(lines_stream(input));
+        assert_eq!(out.len(), 1);
+        assert!(out[0].as_ref().unwrap_err().fatal);
     }
 }

@@ -23,6 +23,16 @@ pub fn fs_list(path: &str, project_root: &Path) -> Stream {
     }
 }
 
+/// fs.read：把文本文件一次读成一个 Str 流项；打不开 / 非 UTF-8 是源项 I/O 错误
+pub fn fs_read(path: &str) -> Stream {
+    match fs::read_to_string(path) {
+        Ok(text) => Box::new(std::iter::once(Ok(Value::Str(text)))),
+        Err(e) => Box::new(std::iter::once(Err(StreamError::item(format!(
+            "fs.read: {path}: {e}"
+        ))))),
+    }
+}
+
 /// fs.stat：对每个路径产出一项；单个路径失败只产生一个 Err 项，不中断其余路径
 pub fn fs_stat(paths: Vec<String>, project_root: &Path) -> Stream {
     let root = project_root.to_path_buf();
