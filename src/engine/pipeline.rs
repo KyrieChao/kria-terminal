@@ -6,7 +6,8 @@ use crate::engine::commands::fs_cmd::{
     fs_delete, fs_list, fs_mkdir, fs_read, fs_stat, fs_write, fs_write_from_stream,
 };
 use crate::engine::ops::{
-    count_stream, filter_stream, get_stream, lines_stream, pick_stream, sort_by_stream, take_stream,
+    count_stream, filter_stream, get_stream, lines_stream, pick_stream, sort_by_stream, tail_stream,
+    take_stream,
 };
 use crate::engine::render::{RenderMode, render_stream};
 use crate::engine::commands::search::{fs_glob, text_grep};
@@ -341,6 +342,13 @@ pub fn execute_pipeline(stages: Vec<Stage>, ctx: &mut Context) -> Result<Stream,
                 }
                 let n = parse_unsigned_arg("take", &stage.args, &ctx.vars)?;
                 take_stream(stream, n)
+            }
+            "tail" => {
+                if !has_input {
+                    return Err("tail 需要管道输入".into());
+                }
+                let n = parse_unsigned_arg("tail", &stage.args, &ctx.vars)?;
+                tail_stream(stream, n)
             }
             "count" => {
                 if !has_input {
@@ -1955,5 +1963,44 @@ mod tests {
         let mut ctx = context_at(std::path::Path::new("."));
         let err = input_error("clear", &mut ctx);
         assert!(err.contains("未知命令: clear"), "{err}");
+    }
+
+    #[test]
+    fn tail_returns_last_items_end_to_end() {
+        let dir = TempDir::new("tail-e2e");
+        dir.file("a.txt", 1);
+        dir.file("b.txt", 1);
+        dir.file("c.txt", 1);
+        let mut ctx = context_at(dir.path());
+        let listing = format!("fs.list \"{}\" | sort-by .name", dir.path().display());
+
+        let items = run_input_items(&format!("{listing} | tail 2 | get .name"), &mut ctx);
+        assert_eq!(
+            items,
+            vec![
+                Ok(Value::Str("b.txt".into())),
+                Ok(Value::Str("c.txt".into())),
+            ]
+        );
+
+        run_input_items("let n = 1", &mut ctx);
+        let items = run_input_items(&format!("{listing} | tail $n | get .name"), &mut ctx);
+        assert_eq!(items, vec![Ok(Value::Str("c.txt".into()))]);
+
+        // tail 与 take/filter/sort-by 一样不改变渲染模式
+        assert_eq!(
+            scan_render_mode(&parse("fs.list | stat | tail 2")),
+            RenderMode::Detail
+        );
+        assert_eq!(
+            scan_render_mode(&parse("fs.list | pick .name | tail 2")),
+            RenderMode::Fields
+        );
+
+        assert!(execute_input("tail 2", &mut ctx).is_err());
+        assert!(execute_input(&format!("{listing} | tail"), &mut ctx).is_err());
+        assert!(execute_input(&format!("{listing} | tail abc"), &mut ctx).is_err());
+        let err = input_error(&format!("{listing} | tail $missing"), &mut ctx);
+        assert!(err.contains("变量不存在: missing"), "{err}");
     }
 }

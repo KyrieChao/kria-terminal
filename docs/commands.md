@@ -156,6 +156,7 @@ CPU% 需要两次采样（可能约 200ms）。当前没有 `process.get` / `pro
 | `sort-by .field [--desc]` | 障碍算子：按字段稳定排序；升序 `Null` 最前、降序最后，非空键必须同类型（Int / Float / Str / Bool；NaN 不可排序） |
 | `pick .f1 .f2` | 投影字段，产出普通 Record |
 | `take <n>` | 取前 n 个 |
+| `tail <n>` | 障碍算子：收齐上游后取最后 n 个 `Ok` 项（`n = 0` 不拉上游；项错误先转发；`fatal` 不产出尾部结果） |
 | `count` | 障碍算子：计数（只数 `Ok` 项），产出 `Int` |
 | `get .field` | 逐项取字段值作为新的流项 |
 

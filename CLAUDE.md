@@ -148,7 +148,7 @@ src/engine/
                 + parse_field_path / parse_var_path（`.a.b` / `$a.b`）+ get_path / get_var（嵌套取值）；裸字段报错
                 + 单位字面量（1KiB=1024 / 1MiB=1024^2；1KB=1000 / 1MB=1000^2 …）
   context.rs    Context{project_root, vars: BTreeMap<String, Value>}（discover / cd）、find_project_root、relative_under、home_dir
-  ops.rs        filter_stream（带变量环境）/ take_stream（惰性适配器）/ count_stream / pick_stream /
+  ops.rs        filter_stream（带变量环境）/ take_stream（惰性适配器）/ tail_stream（障碍算子）/ count_stream / pick_stream /
                 get_stream / sort_by_stream（障碍算子）/ lines_stream（text.lines）
   pipeline.rs   execute_input（语句级入口：let 或管道）+ execute_pipeline（返回惰性 Stream）+ scan_render_mode
                 + run_input（execute_input + render 的薄壳）
@@ -181,11 +181,11 @@ src/test_support.rs  仅测试编译（collect / counted_stream / TempDir）
 
 **架构要点**：`exec_in_session` 与本地 REPL 都走 `pipeline::execute_input` →（`let` 则单独处理）`execute_pipeline`，这是“两个入口、一个引擎”的落地方式；`execute_pipeline` 只负责分派与串流、返回 `Stream`，渲染与 stdout 在 `pipeline::run_input` / `render_stream`；客户端 `client.rs` 的 `print_exec_result` 是从 JSON 重新还原 Name/Detail/Fields 渲染（daemon 返回 JSON，不返回预渲染文本）。daemon 返回的 `cwd` 目前取 `std::env::current_dir()`（进程级），而 `cd` 在 `Context::cd` 里也是 `set_current_dir`，两者一致但意味着会话 cwd 是进程全局的。
 
-已实现命令与算子：`fs.list [path]`（默认 `.`）、`fs.read <path>`、`fs.write <path> [data]`、`fs.mkdir <path>`、`fs.delete <path> [--recursive]`、`fs.stat <path...>`、`fs.glob <pattern>`、`cd [path]`、`pwd`、`filter { 条件 }`、`stat [{ 条件 }]`（`ls -l` 风格详情视图）、`take <n>`（数值可用 `$变量`）、`count`、`pick .f1 .f2 ...`、`get .field`、`sort-by .field [--desc]`、`text.lines [字符串]`、`text.grep --pattern <p> [--in <file>...]`、`run <program> <args...>`、`process.list`、`sys.info`、`let name = ...`、`vars list/get/clear`、`exit`。
+已实现命令与算子：`fs.list [path]`（默认 `.`）、`fs.read <path>`、`fs.write <path> [data]`、`fs.mkdir <path>`、`fs.delete <path> [--recursive]`、`fs.stat <path...>`、`fs.glob <pattern>`、`cd [path]`、`pwd`、`filter { 条件 }`、`stat [{ 条件 }]`（`ls -l` 风格详情视图）、`take <n>`（数值可用 `$变量`）、`tail <n>`（数值可用 `$变量`）、`count`、`pick .f1 .f2 ...`、`get .field`、`sort-by .field [--desc]`、`text.lines [字符串]`、`text.grep --pattern <p> [--in <file>...]`、`run <program> <args...>`、`process.list`、`sys.info`、`let name = ...`、`vars list/get/clear`、`exit`。
 **REPL 界面 / help**：`clear` 是 REPL 层界面命令，只在本地 REPL（main.rs）与 `--attach` 输入循环（client.rs）本地处理——输出 `render::CLEAR_SCREEN_SEQUENCE`（`\x1b[2J\x1b[H`）并 continue，不发送给 daemon、不进 `execute_input`、`--agent` exec 会得到 `未知命令: clear`。`--help` / `-h` 由 clap 提供（退出码 0）；`HELP_TEXT` 通过 `after_help` / `after_long_help` 列出 REPL 常用命令与示例。
 `fs.entry` 字段：`type_tag`（固定 `"fs.entry"`，领域对象标签）、`name`、`path`（绝对路径）、`relative_path`（相对项目根；根探测优先级：`.kria_terminal.toml` 显式文件 → `.git`/`Cargo.toml`/`package.json` 等标记 → cwd 回退）、`size`、`type`（`File`/`Dir`/`Symlink`）、`mode`（权限位 `Int`，八进制权限值在 JSON 里表现为十进制）、`modified`、`accessed`、`created`、`symlink_target`（时间字段缺省/非链接/跨盘符为 `Null`；`fs.stat` 与 `fs.list` 都不跟随符号链接）。`readonly` 已删除——可由 `mode` 推出。人侧渲染把 `mode` 位转回 rwx 串。
 
-**算子语义（已实现）**：字段引用强制 `.field` 并支持 `.a.b`；`pick` 产出只含所选字段的普通 Record（不自动保留 `type_tag`，显式选 `.type_tag` 时照常保留）；`count` 产出 `Int`；`get` 逐项取字段值；`take` 凑够 n 项即短路；`count` / `sort-by` 收齐上游，`sort-by` 稳定排序且升序 `Null` 最前、降序最后，非空键必须同类型（Int / Float / Str / Bool；NaN 不可排序）；`Value::Float` 支持 JSON 数字、比较与排序（暂无浮点字面量）。
+**算子语义（已实现）**：字段引用强制 `.field` 并支持 `.a.b`；`pick` 产出只含所选字段的普通 Record（不自动保留 `type_tag`，显式选 `.type_tag` 时照常保留）；`count` 产出 `Int`；`get` 逐项取字段值；`take` 凑够 n 项即短路；`tail <n>` 收齐上游后只产出最后 n 个 `Ok` 项（`n=0` 不拉上游；项错误先转发、不占名额；`fatal` 不产出尾部结果）；`count` / `sort-by` / `tail` 收齐上游，`sort-by` 稳定排序且升序 `Null` 最前、降序最后，非空键必须同类型（Int / Float / Str / Bool；NaN 不可排序）；`Value::Float` 支持 JSON 数字、比较与排序（暂无浮点字面量）。
 
 **错误语义（已实现）**：`StreamError { message, fatal }` 区分两类错误。源项 I/O 错误是项错误（`item`，产出 Err 后继续，如 `fs.stat` 个别路径失败）；算子求值错误是程序错误（`fatal`，产出 Err 后停流，不产出排序/投影的半截结果）；上游 Err 原样透传并保留类别，下游遇 `fatal` 也停止拉取；障碍算子转发途中项错误，遇 `fatal` 只转发错误、不产出计数/排序结果；`take` 按流项计数（Err 也占名额）。
 

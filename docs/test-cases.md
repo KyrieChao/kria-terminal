@@ -247,7 +247,7 @@ cargo test                 # 全过
 printf 'fs.list\nfs.list | stat { .type == Dir }\nfs.stat Cargo.toml\npwd\nexit\n' | ./target/debug/kria-terminal.exe
 ```
 
-## 10. P0 算子（take / count / pick / get / sort-by）
+## 10. P0 算子（take / tail / count / pick / get / sort-by）
 
 以下对应当前重组后的 `src/` 目录：顶层直接子项为 `engine/`、`main.rs`、`session/`、`test_support.rs`，`.rs` 文件共 21 个（分布在顶层、`engine/`、`engine/commands/`、`session/`）。文件大小与 `fs.list` 枚举顺序随代码变化，升/降序断言以字段值为准。
 
@@ -255,6 +255,9 @@ printf 'fs.list\nfs.list | stat { .type == Dir }\nfs.stat Cargo.toml\npwd\nexit\
 | :--- | :--- | :--- |
 | take 短路 | `fs.list src \| take 2` | 只输出前两个名字（顺序由目录枚举决定） |
 | take 0 | `fs.list src \| take 0` | 无输出 |
+| tail | `fs.list src/engine \| sort-by .name \| tail 2 \| get .name` | `syntax.rs`、`value.rs`（收齐后取最后 2 个） |
+| tail 变量 | `let n = 1`，然后 `fs.list src/engine \| sort-by .name \| tail $n \| get .name` | `value.rs` |
+| tail 0 | `fs.list src/engine \| tail 0` | 无输出，且不拉取上游 |
 | 非法 take | `fs.list src \| take abc` | stderr: `错误: take 需要非负整数: abc` |
 | count | `fs.list src \| count` | 输出一个整数（当前为 `4`：两个目录 + 两个顶层文件） |
 | pick | `fs.list src \| filter { .type == File } \| sort-by .size --desc \| pick .name .size \| take 2` | 两段只含 `name` / `size` 的字段块（没有 `type_tag`）；当前是 `main.rs`、`test_support.rs` |

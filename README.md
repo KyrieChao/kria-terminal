@@ -22,6 +22,7 @@
 | `filter { 条件 }` | 惰性过滤管道项，条件为真时放行 | `fs.list \| filter { .type == File }` |
 | `stat [{ 条件 }]` | 切换为 `ls -l` 风格详情视图，可选带条件块过滤 | `fs.list \| stat { .type == File }` |
 | `take <n>` | 取前 n 个流项；凑够后立即停止，不再向上游拉取（`n = 0` 不拉取）；n 可以是 `$变量` | `fs.list \| take 5`、`fs.list \| take $n` |
+| `tail <n>` | 取最后 n 个 `Ok` 流项（障碍算子，先收齐上游）；`n = 0` 不拉取上游；n 可以是 `$变量` | `fs.read README.md \| text.lines \| tail 5` |
 | `count` | 收齐输入并计数，产出 `Int` | `fs.list \| count` |
 | `pick .f1 .f2 ...` | 投影所选字段，产出普通 Record（不自动保留 `type_tag`） | `fs.list \| pick .name .size` |
 | `get .field` | 逐项取出字段值作为新的流项 | `fs.list \| get .name` |
@@ -40,7 +41,7 @@
 
 - 阶段之间用 `|` 连接，`fs.list` 产出的目录项是惰性迭代器：每拉取一项才读取目录项并构造对象。
 - `filter` / `take` / `pick` / `get` / `text.lines` 是惰性适配器，拉一项处理一项；`stat` 只改变渲染模式，不物化整包数据。
-- `count` / `sort-by` 是障碍算子：必须收齐上游才能给出结果；`take <n>` 凑够 n 项即短路，不再拉取后面的项。
+- `tail` / `count` / `sort-by` 是障碍算子：必须收齐上游才能给出结果；`take <n>` 凑够 n 项即短路，不再拉取后面的项。
 - 管道内传递的是 `Value` 对象，不经过文本序列化。
 
 ### 算子语义
@@ -48,6 +49,8 @@
 - 字段引用必须带点：`filter { .size > 10 }`、`sort-by .size`、`pick .name .size`。
   支持嵌套路径（如 `.owner.name`）；裸标识符 `type == File` 会报错，不再当作字段。
 - `take <n>`：只产出前 n 个流项（`Err` 项也占一个名额），到 n 就返回 `None`。
+- `tail <n>`：收齐上游后只产出最后 n 个 `Ok` 项（`n = 0` 直接返回空流、不拉上游；超过长度则全部产出）。
+  途中项错误先转发并继续、不占名额；`fatal` 只转发错误、不产出尾部结果；与 `take` 一样 `n` 可写 `$变量`、不改渲染模式。
 - `count`：只统计 `Ok` 项；最后产出一个 `Value::Int`。
 - `pick .f1 .f2 ...`：每个 Record 变成一个只含所选字段的新 Record；字段按原结构重建
   （`.owner.name` → `owner: { name: ... }`）。投影结果不自动保留 `type_tag`。
@@ -233,9 +236,9 @@ type           File
 ...
 > fs.list src/engine | sort-by .size --desc | pick .name .size | take 2
 name           pipeline.rs
-size           78336
+size           80136
 name           ops.rs
-size           36563
+size           40468
 ```
 
 变量、读取文本与外部命令：
@@ -244,7 +247,7 @@ size           36563
 > let minSize = 50
 > fs.list src/engine | filter { .size > $minSize } | sort-by .size --desc | pick .name .size | take 1
 name           pipeline.rs
-size           78336
+size           80136
 > let text = fs.read README.md
 > $text | text.lines | take 1
 # Kria-Terminal

@@ -87,6 +87,52 @@ pub fn take_stream(mut input: Stream, n: usize) -> Stream {
     }))
 }
 
+/// 取最后 n 项（障碍算子）：必须收齐上游才知道末尾，只保留最后 n 个 Ok 项。
+/// n = 0 立刻结束、不拉取上游（与 take 0 对齐）。项错误先转发并继续、不占尾部名额；
+/// 遇到 fatal 只转发错误，不产出尾部结果。
+pub fn tail_stream(mut input: Stream, n: usize) -> Stream {
+    if n == 0 {
+        return Box::new(std::iter::empty());
+    }
+    let mut pending: std::collections::VecDeque<Result<Value, StreamError>> =
+        std::collections::VecDeque::new();
+    let mut started = false;
+    Box::new(std::iter::from_fn(move || {
+        if !started {
+            started = true;
+            let mut tail: std::collections::VecDeque<Value> = std::collections::VecDeque::new();
+            let mut errors = Vec::new();
+            let mut fatal = None;
+            for item in input.by_ref() {
+                match item {
+                    Err(e) if e.fatal => {
+                        fatal = Some(e);
+                        break;
+                    }
+                    Err(e) => errors.push(e),
+                    Ok(v) => {
+                        tail.push_back(v);
+                        if tail.len() > n {
+                            tail.pop_front();
+                        }
+                    }
+                }
+            }
+            for e in errors {
+                pending.push_back(Err(e));
+            }
+            if let Some(e) = fatal {
+                pending.push_back(Err(e));
+            } else {
+                for v in tail {
+                    pending.push_back(Ok(v));
+                }
+            }
+        }
+        pending.pop_front()
+    }))
+}
+
 /// 计数（障碍算子）：收齐上游后产出一个 Int；只剩 Ok 项参与计数。
 /// 收齐途中遇到的项错误先原样转发，最后再产出计数。
 pub fn count_stream(input: Stream) -> Stream {
@@ -1023,5 +1069,74 @@ mod tests {
         let out = collect(lines_stream(input));
         assert_eq!(out.len(), 1);
         assert!(out[0].as_ref().unwrap_err().fatal);
+    }
+
+    #[test]
+    fn tail_returns_last_n_and_drains_upstream() {
+        use crate::test_support::counted_stream;
+        let (input, pulls) = counted_stream(vec![
+            Ok(Value::Int(1)),
+            Ok(Value::Int(2)),
+            Ok(Value::Int(3)),
+        ]);
+        let out = collect(tail_stream(input, 2));
+        assert_eq!(out, vec![Ok(Value::Int(2)), Ok(Value::Int(3))]);
+        assert_eq!(pulls.get(), 4, "tail 必须收齐上游（3 项 + 1 次 None）");
+    }
+
+    #[test]
+    fn tail_zero_does_not_pull_and_tail_beyond_end_returns_all() {
+        use crate::test_support::counted_stream;
+        let (input, pulls) = counted_stream(vec![Ok(Value::Int(1))]);
+        assert!(collect(tail_stream(input, 0)).is_empty());
+        assert_eq!(pulls.get(), 0);
+
+        let input = ok_stream(vec![Value::Int(1), Value::Int(2), Value::Int(3)]);
+        assert_eq!(
+            collect(tail_stream(input, 5)),
+            vec![Ok(Value::Int(1)), Ok(Value::Int(2)), Ok(Value::Int(3))]
+        );
+    }
+
+    #[test]
+    fn tail_forwards_item_errors_but_only_keeps_last_n_ok_items() {
+        let input: Stream = Box::new(
+            vec![
+                Err(StreamError::item("io-1")),
+                Ok(Value::Int(1)),
+                Err(StreamError::item("io-2")),
+                Ok(Value::Int(2)),
+                Ok(Value::Int(3)),
+            ]
+            .into_iter(),
+        );
+        let out = collect(tail_stream(input, 2));
+        assert_eq!(
+            out,
+            vec![
+                Err(StreamError::item("io-1")),
+                Err(StreamError::item("io-2")),
+                Ok(Value::Int(2)),
+                Ok(Value::Int(3)),
+            ]
+        );
+    }
+
+    #[test]
+    fn tail_fatal_error_discards_tail_result() {
+        let input: Stream = Box::new(
+            vec![
+                Ok(Value::Int(1)),
+                Ok(Value::Int(2)),
+                Err(StreamError::fatal("boom")),
+                Ok(Value::Int(3)),
+            ]
+            .into_iter(),
+        );
+        let out = collect(tail_stream(input, 2));
+        assert_eq!(out.len(), 1);
+        let err = out[0].as_ref().unwrap_err();
+        assert!(err.fatal);
+        assert_eq!(err.message, "boom");
     }
 }
