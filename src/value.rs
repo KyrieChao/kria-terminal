@@ -7,6 +7,7 @@ pub enum Value {
     Null,
     Bool(bool),
     Int(i64),
+    Float(f64),
     Str(String),
     List(Vec<Value>),
     Record(BTreeMap<String, Value>),
@@ -18,6 +19,9 @@ impl Value {
             Value::Null => Json::Null,
             Value::Bool(b) => Json::Bool(*b),
             Value::Int(n) => Json::from(*n),
+            Value::Float(f) => serde_json::Number::from_f64(*f)
+                .map(Json::Number)
+                .unwrap_or(Json::Null),
             Value::Str(s) => Json::String(s.clone()),
             Value::List(items) => Json::Array(items.iter().map(Value::to_json).collect()),
             Value::Record(f) => {
@@ -43,6 +47,12 @@ mod tests {
             Value::List(vec![Value::Bool(true)]),
         ]);
         assert_eq!(v.to_json(), serde_json::json!([1, "a", [true]]));
+    }
+
+    #[test]
+    fn float_to_json_handles_finite_and_non_finite() {
+        assert_eq!(Value::Float(1.5).to_json(), serde_json::json!(1.5));
+        assert_eq!(Value::Float(f64::NAN).to_json(), serde_json::Value::Null);
     }
 }
 
@@ -119,6 +129,14 @@ pub fn compare(op: CmpOp, l: &Value, r: &Value) -> Result<bool, String> {
             CmpOp::Ne => Ok(a != b),
             _ => Err("布尔值只支持 == / !=".into()),
         },
+        (Value::Float(a), Value::Float(b)) => Ok(match op {
+            CmpOp::Eq => a == b,
+            CmpOp::Ne => a != b,
+            CmpOp::Lt => a < b,
+            CmpOp::Le => a <= b,
+            CmpOp::Gt => a > b,
+            CmpOp::Ge => a >= b,
+        }),
         _ => Err(format!("类型不匹配: {l:?} 与 {r:?}")),
     }
 }

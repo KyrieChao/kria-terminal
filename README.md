@@ -12,18 +12,25 @@
 | :--- | :--- | :--- |
 | `fs.list [path]` | 惰性列出目录项，默认当前目录 `.`；名称横向输出，目录带 `/` 后缀 | `fs.list`、`fs.list src` |
 | `fs.read <path>` | 读取一个 UTF-8 文本文件，产出单个 `Str` 项 | `fs.read README.md` |
+| `fs.write <path> [data]` | 写 UTF-8 文件（覆盖）：`<data>` 是字面量，或管道中恰好一个 Str；产出 `fs.op-result` | `fs.write out.txt "hello"`、`$text \| fs.write out.txt` |
+| `fs.mkdir <path>` | 递归创建目录，产出 `fs.op-result` | `fs.mkdir logs/2026` |
+| `fs.delete <path> [--recursive]` | 删文件或空目录；非空目录必须显式 `--recursive`，产出 `fs.op-result` | `fs.delete out.txt` |
 | `fs.stat <path...>` | 输出一个或多个路径的全部字段块 | `fs.stat Cargo.toml src` |
+| `fs.glob <pattern>` | 按 glob 找路径（`*` / `?` / `**`），产出 `fs.entry` 流 | `fs.glob "src/**/*.rs"` |
 | `cd [path]` | 切换当前目录并重新探测项目根，默认回到用户主目录 | `cd src`、`cd` |
 | `pwd` | 输出当前工作目录的绝对路径 | `pwd` |
 | `filter { 条件 }` | 惰性过滤管道项，条件为真时放行 | `fs.list \| filter { .type == File }` |
 | `stat [{ 条件 }]` | 切换为 `ls -l` 风格详情视图，可选带条件块过滤 | `fs.list \| stat { .type == File }` |
-| `take <n>` | 取前 n 个流项；凑够后立即停止，不再向上游拉取（`n = 0` 不拉取） | `fs.list \| take 5` |
+| `take <n>` | 取前 n 个流项；凑够后立即停止，不再向上游拉取（`n = 0` 不拉取）；n 可以是 `$变量` | `fs.list \| take 5`、`fs.list \| take $n` |
 | `count` | 收齐输入并计数，产出 `Int` | `fs.list \| count` |
 | `pick .f1 .f2 ...` | 投影所选字段，产出普通 Record（不自动保留 `type_tag`） | `fs.list \| pick .name .size` |
 | `get .field` | 逐项取出字段值作为新的流项 | `fs.list \| get .name` |
 | `sort-by .field [--desc]` | 按字段稳定排序，`--desc` 降序 | `fs.list \| sort-by .size --desc` |
 | `text.lines [字符串]` | 无参数：拆管道里的 Str；有参数：直接拆该字符串 | `fs.read README.md \| text.lines` |
+| `text.grep --pattern <p> [--in <file>...]` | 按字面子串逐行搜索文件，产出 `text.match`（path / line_no / line） | `fs.glob "src/*.rs" \| text.grep --pattern todo` |
 | `run <program> <args...>` | 直接起外部程序（不经 shell），产出 `command.result` | `run git --version` |
+| `process.list` | 进程快照流（`process.info`），按 pid 升序 | `process.list \| filter { .name == "cargo" }` |
+| `sys.info` | 单个 `sys.info` Record（os / release / hostname / arch / uptime） | `sys.info` |
 | `let name = ...` | 定义会话变量（行首**语句**，不进管道） | `let minSize = 1024` |
 | `vars list` / `vars get <name>` / `vars clear` | 列出 / 取一个 / 清空会话变量 | `vars get minSize` |
 | `exit` | 退出 REPL | `exit` |
@@ -45,7 +52,8 @@
   （`.owner.name` → `owner: { name: ... }`）。投影结果不自动保留 `type_tag`。
 - `get .field`：每个 Record 产出它的字段值；嵌套路径同样可用。
 - `sort-by .field [--desc]`：稳定排序；升序时 `Null` 排最前、降序时排最后（`null` 可与非空键混排）；
-  非空键必须同属 `Int` / `Str` / `Bool` 之一，类型不一致即报错。`--desc` 可写在字段前后。
+  非空键必须同属 `Int` / `Float` / `Str` / `Bool` 之一，类型不一致即报错；`Float` 的 `NaN` 不可排序（fatal）。
+  `--desc` 可写在字段前后。
 - 渲染模式以最后产出数据的阶段为准：`pick` → `Fields`，`count` / `get` → `Name`（标量输出），
   `filter` / `sort-by` / `take` 不改变模式；`run` / `vars list` / `text.lines` / `fs.read` 的类型见以下各节。
 
@@ -63,6 +71,7 @@
   `vars get <name[.path]>`（也接受 `$name` 写法）取一个值；`vars clear` 清空。
 - 只有一层作用域，同名 `let` 覆盖；`cd` 不清变量。本地 REPL 一份变量表；daemon 的变量在会话 Context 里，
   跨多次 `exec` 保持（`--attach` 与 `--agent` 共享）。
+- `take` 的个数参数可以写 `$n`（变量须是 >= 0 的 `Int`；`$cfg.n` 这样在 Record 里下钻也支持）；其它算子参数里的 `$变量` 暂不支持。
 
 ### 文本：`fs.read` 与 `text.lines`
 
@@ -83,6 +92,41 @@
   只有进程起不来（找不到程序等）才是源项 I/O 错误（item）。`run` 是来源；mode 为 Fields。
 - 目前没有超时/取消，不支持交互式程序；安全分级还没实现（`run` 会直接执行程序）。
   Kria 会话变量不会自动变成子进程的 OS 环境变量。
+
+### 写文件：`fs.write` / `fs.mkdir` / `fs.delete`
+
+- 三者都产出 `fs.op-result` Record：`type_tag: "fs.op-result"`、`action: "write" | "mkdir" | "delete"`、
+  `path`（调用时给的路径串）、`success: Bool`、`error: Str | Null`。
+  I/O 失败（权限、不存在、目标是目录……）是 `success:false` 的正常结果，不是 Err；用法错误（参数/输入类型）才是命令级 Err。
+- `fs.write <path> <data>` 按 UTF-8 覆盖写（不 append、不自动建父目录），空串也是合法数据。
+  只给 `<path>` 时从管道取内容：必须**恰好一个 `Str` 项**（0 项、多项、非 Str 都是 fatal，且不写文件）；
+  上游有 Err 时只转发错误、不写文件。
+- `fs.mkdir <path>` 递归创建父目录（`create_dir_all`）；目录已存在算成功；同名文件则 `success:false`。
+- `fs.delete <path> [--recursive]` 默认只删文件/符号链接或**空**目录；非空目录必须显式 `--recursive`
+  （`fs.delete --recursive <path>` 也可以）。**目前没有人工确认**（Security 分级尚未实现）；
+  `--recursive` 是唯一保护，属于危险命令。
+- 三者 mode 均为 Fields，op-result 可继续接 `filter { .success }` 等。
+
+### 搜索：`fs.glob` 与 `text.grep`
+
+- `fs.glob <pattern>`：相对模式按 cwd 解析（也接受绝对路径），`/` 与 `\` 都算分隔符。
+  支持段内 `*`（任意非 `/` 字符序列）、`?`（单个字符）、整段 `**`（零或多段目录）；不支持字符类 `[..]`。
+  从第一个通配符之前的字面目录开始递归（不跟随符号链接目录）；文件与目录都返回（`fs.entry`），按路径排序；
+  无匹配 / 起始目录不存在 → 空流。mode Name。
+- `text.grep --pattern <p> [--in <file>...]`：**字面子串**匹配（非正则，区分大小写），逐行按 `str::lines()`；
+  每个匹配行产出 `text.match` Record：`type_tag: "text.match"`、`path`、`line_no`（从 1 起）、`line`（不含换行）。
+  - 给了 `--in`：每个路径必须是文件（不自动递归目录），忽略管道输入；可写多个路径。
+  - 不给 `--in`：消费管道输入，每项可为 `Str` 路径或带 `path` 字段的 `fs.entry` Record
+    （例：`fs.glob "src/**/*.rs" | filter { .type == File } | text.grep --pattern "pub fn"`）。
+  - 文件打不开 / 非 UTF-8 是 item 错误并继续下一项；非路径输入是 fatal；上游 Err 原样透传；空 pattern 匹配每一行。mode Fields。
+
+### 系统信息：`process.list` / `sys.info`
+
+- `process.list`：每个进程一个 `process.info` Record，字段 `type_tag`、`pid`、`ppid`、`name`、
+  `cmdline: List<Str>`、`state`、`mem_bytes`、`cpu_percent: Float`；按 pid 升序。
+  CPU% 需两次采样，调用可能等待约 200ms（sysinfo 最小刷新间隔）。
+- `sys.info`：单个 `sys.info` Record：`type_tag`、`os`、`release`、`hostname`、`arch`、`uptime`（秒）；取不到的字符串给空串、uptime 给 0。
+- 两者不收参数；mode Fields。`Value` 现在也有 `Float`（JSON 数字 / 排序 / 比较；NaN 的 JSON 退化为 Null、`sort-by` 判为不可排序）。
 
 ### 流错误语义
 
@@ -128,9 +172,10 @@
 
 - 字段访问：必须写 `.type`、`.size`；嵌套路径 `.owner.name` 先在当前项取 `owner` 再取 `name`
 - 变量引用 `$name` / `$config.owner`（见「会话变量」一节）；`$` 开头必须是合法变量名
-- 字面量：整数、双引号字符串、`true` / `false`、`null`、PascalCase 枚举标签（如 `File` 被解析为字符串 `"File"`）
-- 比较：`==` `!=` `<` `<=` `>` `>=`
-- 逻辑：`&&`、`||`、`!`，以及圆括号
+- 字面量：整数、带单位大小（`1KiB`=1024、`1MiB`=1048576、`1MB`=1000000；`B`/`KB`/`MB`/`GB`/`TB` 为 1000 进制，`KiB`/`MiB`/`GiB`/`TiB` 为 1024 进制）、
+  双引号字符串、`true` / `false`、`null`、PascalCase 枚举标签（如 `File` 被解析为字符串 `"File"`）
+- 比较：`==` `!=` `<` `<=` `>` `>=`；逻辑：`&&`、`||`、`!`，以及圆括号
+- 单位字面量超出 i64 报“数字超出范围”，未知后缀报“未知大小单位”；目前没有浮点字面量语法（`Float` 只来自 `process.list` 的 cpu_percent）
 
 Null 比较语义：`null == null` 为真；涉及 `Null` 的大小比较一律为 `false`，不报错。
 
@@ -142,11 +187,10 @@ Null 比较语义：`null == null` 为真；涉及 `Null` 的大小比较一律�
 
 ## 尚未实现（规划中的 P0 子集）
 
-- 写入类命令：`fs.write`、`fs.delete`、`fs.mkdir`
-- 值类型与语法：`Float`、`Bytes`、`Table`、`List` 字面量、带单位大小（`1MiB`）、算术、`if/else`、
-  字符串插值、`$变量` 出现在算子参数里（如 `take $n`）等
-- 其他命令：`process.*`、`sys.*`、`net.*`、`text.grep` 等
-- `run` 的超时/取消/流式输出；交互式 PTY 程序；Security 分级与确认流程
+- 值类型与语法：`Bytes`、`Table`、`List` 字面量、浮点字面量、算术、`if/else`、字符串插值、
+  除 `take $n` 之外的算子参数里用 `$变量`
+- 其他命令：`fs.exists`、`process.get` / `process.kill`、其余 `sys.*`（内存/CPU/磁盘/环境等）、`net.*`
+- `run` 的超时/取消/流式输出；交互式 PTY 程序；Security 分级与确认流程（含 `fs.delete --recursive` 的人工确认）
 
 ## 构建与运行
 
@@ -185,9 +229,9 @@ type           File
 ...
 > fs.list src | sort-by .size --desc | pick .name .size | take 2
 name           pipeline.rs
-size           46222
+size           77891
 name           ops.rs
-size           35254
+size           36515
 ```
 
 变量、读取文本与外部命令：
@@ -196,7 +240,7 @@ size           35254
 > let minSize = 50
 > fs.list src | filter { .size > $minSize } | sort-by .size --desc | pick .name .size | take 1
 name           pipeline.rs
-size           46222
+size           77891
 > let text = fs.read README.md
 > $text | text.lines | take 1
 # Kria-Terminal
@@ -266,14 +310,16 @@ printf '{"cmd":"list"}\n' | ./target/debug/kria-terminal.exe --agent
 | `src/main.rs` | CLI 参数与入口分派（`--new` / `--list` / `--attach` / `--agent` / 本地 REPL） |
 | `src/syntax.rs` | 阶段切分与参数分词（`Stage` / `Arg`） |
 | `src/path.rs` | 跨平台路径形态识别 |
-| `src/value.rs` | `Value` 对象模型（含 `List`）、`Stream`、`StreamError`、比较语义、`to_json` |
-| `src/expr.rs` | 条件表达式词法、语法与求值；`.field` / `$变量` 路径解析（`parse_field_path` / `parse_var_path` / `get_path` / `get_var`） |
+| `src/value.rs` | `Value` 对象模型（含 `List`、`Float`）、`Stream`、`StreamError`、比较语义、`to_json` |
+| `src/expr.rs` | 条件表达式词法、语法与求值（含单位字面量）；`.field` / `$变量` 路径解析（`parse_field_path` / `parse_var_path` / `get_path` / `get_var`） |
 | `src/context.rs` | 会话上下文 `Context { project_root, vars }`、项目根探测 |
-| `src/fs_cmd.rs` | `fs.list` / `fs.stat` / `fs.read` 实现与本地时间格式化 |
+| `src/fs_cmd.rs` | `fs.list` / `fs.stat` / `fs.read` / `fs.write` / `fs.mkdir` / `fs.delete` 实现、op-result 与本地时间格式化 |
 | `src/ops.rs` | `filter` / `take` / `count` / `pick` / `get` / `sort-by` / `text.lines` 算子 |
 | `src/pipeline.rs` | `execute_input` 语句级入口（`let` 与管道）、`execute_pipeline` 分派、渲染模式扫描、`run_input` |
 | `src/render.rs` | 三种渲染模式（`Name` / `Detail` / `Fields`） |
 | `src/run_cmd.rs` | `run` 外部批处理：直接起子进程，产出 `command.result` |
+| `src/search.rs` | `fs.glob` 的路径匹配/遍历，`text.grep` 的逐行子串查找与 `text.match` |
+| `src/sys_cmd.rs` | `process.list` / `sys.info`：基于 `sysinfo` 的只读系统信息对象 |
 | `src/session.rs` | `SessionMeta` / 注册表读写 / `Session`（当前只持有 `Context`） |
 | `src/protocol.rs` | Agent JSON Lines 协议（`Request` / `Response`）与本地 IPC 端点名 |
 | `src/ipc.rs` | 本地进程间通信：Windows 命名管道 / Unix socket |

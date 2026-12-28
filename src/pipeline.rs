@@ -2,12 +2,16 @@ use std::collections::BTreeMap;
 
 use crate::context::{Context, home_dir};
 use crate::expr::{eval_with_vars, parse_expr};
-use crate::fs_cmd::{fs_list, fs_read, fs_stat};
+use crate::fs_cmd::{
+    fs_delete, fs_list, fs_mkdir, fs_read, fs_stat, fs_write, fs_write_from_stream,
+};
 use crate::ops::{
     count_stream, filter_stream, get_stream, lines_stream, pick_stream, sort_by_stream, take_stream,
 };
 use crate::render::{RenderMode, render_stream};
+use crate::search::{fs_glob, text_grep};
 use crate::syntax::{self, Arg, Stage};
+use crate::sys_cmd::{process_list, sys_info};
 use crate::value::{Stream, StreamError, Value};
 
 /// 语句级执行结果：流 + 人侧渲染模式
@@ -69,18 +73,30 @@ fn execute_let(rest: &str, ctx: &mut Context) -> Result<Execution, String> {
         return Err("let 语法: 等号右侧不能为空".into());
     }
 
-    if let Ok(expr) = parse_expr(rhs) {
-        let empty = BTreeMap::new();
-        return match eval_with_vars(&expr, &empty, &ctx.vars) {
-            Ok(value) => {
-                ctx.vars.insert(name.to_string(), value);
-                Ok(Execution {
-                    stream: Box::new(std::iter::empty()),
-                    mode: RenderMode::Name,
-                })
-            }
-            Err(e) => Ok(fatal_execution(e)),
-        };
+    match parse_expr(rhs) {
+        Ok(expr) => {
+            let empty = BTreeMap::new();
+            return match eval_with_vars(&expr, &empty, &ctx.vars) {
+                Ok(value) => {
+                    ctx.vars.insert(name.to_string(), value);
+                    Ok(Execution {
+                        stream: Box::new(std::iter::empty()),
+                        mode: RenderMode::Name,
+                    })
+                }
+                Err(e) => Ok(fatal_execution(e)),
+            };
+        }
+        // 数字/引号/括号开头的不可能是命令行，直接把字面量解析错误报出来（如未知单位、溢出）
+        Err(expr_err)
+            if rhs
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit() || c == '"' || c == '(' || c == '.') =>
+        {
+            return Err(expr_err);
+        }
+        Err(_) => {}
     }
 
     let stages = syntax::parse(rhs);
@@ -165,6 +181,94 @@ pub fn execute_pipeline(stages: Vec<Stage>, ctx: &mut Context) -> Result<Stream,
                 has_input = true;
                 fs_read(path)
             }
+            "fs.write" => {
+                if stage.args.is_empty() || stage.args.len() > 2 {
+                    return Err("fs.write 需要 <path> 或 <path> <data>".into());
+                }
+                let Some(path) = stage.args[0].as_str() else {
+                    return Err("fs.write 不接受 { } 块".into());
+                };
+                if stage.args.len() == 2 {
+                    let Some(data) = stage.args[1].as_str() else {
+                        return Err("fs.write 不接受 { } 块".into());
+                    };
+                    has_input = true;
+                    Box::new(std::iter::once(Ok(fs_write(path, data))))
+                } else {
+                    if !has_input {
+                        return Err("fs.write 需要 <data> 或管道输入一个 Str".into());
+                    }
+                    has_input = true;
+                    fs_write_from_stream(stream, path)
+                }
+            }
+            "fs.mkdir" => {
+                if stage.args.len() != 1 {
+                    return Err("fs.mkdir 需要且只需要一个路径".into());
+                }
+                let Some(path) = stage.args[0].as_str() else {
+                    return Err("fs.mkdir 不接受 { } 块".into());
+                };
+                has_input = true;
+                Box::new(std::iter::once(Ok(fs_mkdir(path))))
+            }
+            "fs.delete" => {
+                let mut path: Option<&str> = None;
+                let mut recursive = false;
+                for arg in &stage.args {
+                    let Some(text) = arg.as_str() else {
+                        return Err("fs.delete 不接受 { } 块".into());
+                    };
+                    if text == "--recursive" {
+                        if recursive {
+                            return Err("fs.delete 的 --recursive 只能写一次".into());
+                        }
+                        recursive = true;
+                    } else if text.starts_with("--") {
+                        return Err(format!("fs.delete 未知参数: {text}"));
+                    } else if path.is_some() {
+                        return Err("fs.delete 只能接受一个路径".into());
+                    } else {
+                        path = Some(text);
+                    }
+                }
+                let Some(path) = path else {
+                    return Err("fs.delete 需要路径".into());
+                };
+                has_input = true;
+                Box::new(std::iter::once(Ok(fs_delete(path, recursive))))
+            }
+            "fs.glob" => {
+                if stage.args.len() != 1 {
+                    return Err("fs.glob 需要且只需要一个模式".into());
+                }
+                let Some(pattern) = stage.args[0].as_str() else {
+                    return Err("fs.glob 不接受 { } 块".into());
+                };
+                has_input = true;
+                fs_glob(pattern, &ctx.project_root)
+            }
+            "text.grep" => {
+                let (pattern, in_paths) = parse_grep_args(&stage.args)?;
+                match in_paths {
+                    Some(paths) => {
+                        has_input = true;
+                        let seed: Stream = Box::new(
+                            paths.into_iter().map(|p| Ok(Value::Str(p))),
+                        );
+                        text_grep(seed, pattern)
+                    }
+                    None => {
+                        if !has_input {
+                            return Err(
+                                "text.grep 需要 --in <文件...> 或管道输入文件路径".into()
+                            );
+                        }
+                        has_input = true;
+                        text_grep(stream, pattern)
+                    }
+                }
+            }
             "text.lines" => match stage.args.as_slice() {
                 [] => {
                     if !has_input {
@@ -197,6 +301,20 @@ pub fn execute_pipeline(stages: Vec<Stage>, ctx: &mut Context) -> Result<Stream,
                 has_input = true;
                 crate::run_cmd::run_command(program, rest)
             }
+            "process.list" => {
+                if !stage.args.is_empty() {
+                    return Err("process.list 不接受参数".into());
+                }
+                has_input = true;
+                process_list()
+            }
+            "sys.info" => {
+                if !stage.args.is_empty() {
+                    return Err("sys.info 不接受参数".into());
+                }
+                has_input = true;
+                sys_info()
+            }
             "filter" => {
                 if !has_input {
                     return Err(format!("{} 需要管道输入", stage.cmd));
@@ -221,7 +339,7 @@ pub fn execute_pipeline(stages: Vec<Stage>, ctx: &mut Context) -> Result<Stream,
                 if !has_input {
                     return Err("take 需要管道输入".into());
                 }
-                let n = parse_unsigned_arg("take", &stage.args)?;
+                let n = parse_unsigned_arg("take", &stage.args, &ctx.vars)?;
                 take_stream(stream, n)
             }
             "count" => {
@@ -359,15 +477,87 @@ pub fn execute_pipeline(stages: Vec<Stage>, ctx: &mut Context) -> Result<Stream,
     Ok(stream)
 }
 
-fn parse_unsigned_arg(cmd: &str, args: &[Arg]) -> Result<usize, String> {
+fn parse_unsigned_arg(
+    cmd: &str,
+    args: &[Arg],
+    vars: &BTreeMap<String, Value>,
+) -> Result<usize, String> {
     if args.len() != 1 {
         return Err(format!("{cmd} 需要一个非负整数参数"));
     }
     let Some(text) = args[0].as_str() else {
         return Err(format!("{cmd} 不接受 {{ }} 块"));
     };
+    if text.starts_with('$') {
+        let path = crate::expr::parse_var_path(text)?;
+        let value = crate::expr::get_var(vars, &path)?;
+        return match value {
+            Value::Int(n) if *n >= 0 => usize::try_from(*n)
+                .map_err(|_| format!("{cmd} 需要非负整数: 变量 {text} 太大")),
+            Value::Int(n) => Err(format!("{cmd} 需要非负整数: 变量 {text} 的值是 {n}")),
+            other => Err(format!(
+                "{cmd} 需要非负整数: 变量 {text} 不是 Int（{other:?}）"
+            )),
+        };
+    }
     text.parse::<usize>()
         .map_err(|_| format!("{cmd} 需要非负整数: {text}"))
+}
+
+/// `text.grep --pattern <p> [--in <文件>...]`：返回 (模式, Some(显式文件列表)) 或 (模式, None)
+fn parse_grep_args(args: &[Arg]) -> Result<(String, Option<Vec<String>>), String> {
+    let mut pattern: Option<String> = None;
+    let mut in_paths: Option<Vec<String>> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let Some(text) = args[i].as_str() else {
+            return Err("text.grep 不接受 { } 块".into());
+        };
+        match text {
+            "--pattern" => {
+                if pattern.is_some() {
+                    return Err("text.grep --pattern 只能写一次".into());
+                }
+                i += 1;
+                let Some(value) = args.get(i).and_then(|a| a.as_str()) else {
+                    return Err("text.grep --pattern 需要一个模式".into());
+                };
+                pattern = Some(value.to_string());
+                i += 1;
+            }
+            "--in" => {
+                i += 1;
+                let list = in_paths.get_or_insert_with(Vec::new);
+                let mut count = 0;
+                while i < args.len() {
+                    let Some(path) = args[i].as_str() else {
+                        return Err("text.grep 不接受 { } 块".into());
+                    };
+                    if path.starts_with("--") {
+                        break;
+                    }
+                    list.push(path.to_string());
+                    count += 1;
+                    i += 1;
+                }
+                if count == 0 {
+                    return Err("text.grep --in 后面需要至少一个文件路径".into());
+                }
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("text.grep 未知参数: {other}"));
+            }
+            other => {
+                return Err(format!(
+                    "text.grep 多余参数: {other}（文件路径写在 --in 之后）"
+                ));
+            }
+        }
+    }
+    let Some(pattern) = pattern else {
+        return Err("text.grep 需要 --pattern <模式>".into());
+    };
+    Ok((pattern, in_paths))
 }
 
 /// 解析算子参数里的一个或多个字段引用（如 `.name .size`）
@@ -431,8 +621,13 @@ pub fn scan_render_mode(stages: &[Stage]) -> RenderMode {
                 };
             }
             // 这些阶段会重新产出数据，覆盖之前设置的详情/字段模式
-            "fs.list" | "pwd" | "cd" | "fs.read" | "text.lines" => mode = RenderMode::Name,
+            "fs.list" | "fs.glob" | "pwd" | "cd" | "fs.read" | "text.lines" => {
+                mode = RenderMode::Name
+            }
             "run" => mode = RenderMode::Fields,
+            "fs.write" | "fs.mkdir" | "fs.delete" => mode = RenderMode::Fields,
+            "text.grep" => mode = RenderMode::Fields,
+            "process.list" | "sys.info" => mode = RenderMode::Fields,
             cmd if cmd.starts_with('$') => mode = RenderMode::Name,
             _ => {}
         }
@@ -1182,5 +1377,576 @@ mod tests {
         assert!(execute_input("run", &mut ctx).is_err());
         assert!(execute_input("run a {}", &mut ctx).is_err());
         assert_eq!(scan_render_mode(&parse("run echo hi")), RenderMode::Fields);
+    }
+
+    // ---- D: 单位字面量与 take $n ----
+
+    #[test]
+    fn take_accepts_variable_count_and_rejects_bad_values() {
+        let dir = TempDir::new("take-variable");
+        dir.file("a.txt", 1);
+        dir.file("b.txt", 2);
+        dir.file("c.txt", 3);
+        let mut ctx = context_at(dir.path());
+        let listing = format!("fs.list \"{}\"", dir.path().display());
+
+        run_input_items("let n = 2", &mut ctx);
+        let items = run_input_items(&format!("{listing} | take $n"), &mut ctx);
+        assert_eq!(items.len(), 2);
+        run_input_items("let zero = 0", &mut ctx);
+        let items = run_input_items(&format!("{listing} | take $zero"), &mut ctx);
+        assert!(items.is_empty());
+
+        let mut nested = std::collections::BTreeMap::new();
+        nested.insert("n".to_string(), Value::Int(1));
+        ctx.vars.insert("cfg".to_string(), Value::Record(nested));
+        let items = run_input_items(&format!("{listing} | take $cfg.n"), &mut ctx);
+        assert_eq!(items.len(), 1);
+
+        ctx.vars.insert("neg".to_string(), Value::Int(-1));
+        let err = input_error(&format!("{listing} | take $neg"), &mut ctx);
+        assert!(err.contains("变量 $neg 的值是 -1"), "{err}");
+        ctx.vars.insert("label".to_string(), Value::Str("x".into()));
+        let err = input_error(&format!("{listing} | take $label"), &mut ctx);
+        assert!(err.contains("不是 Int"), "{err}");
+        let err = input_error(&format!("{listing} | take $missing"), &mut ctx);
+        assert!(err.contains("变量不存在: missing"), "{err}");
+        // 字面量写法不变
+        let items = run_input_items(&format!("{listing} | take 1"), &mut ctx);
+        assert_eq!(items.len(), 1);
+    }
+
+    #[test]
+    fn unit_literals_work_in_let_and_filter() {
+        let dir = TempDir::new("unit-let");
+        dir.file("small.bin", 1024);
+        dir.file("big.bin", 2_000_000);
+        let mut ctx = context_at(dir.path());
+        run_input_items("let min = 1MiB", &mut ctx);
+        assert_eq!(ctx.vars.get("min"), Some(&Value::Int(1_048_576)));
+        let stages = parse(&format!(
+            "fs.list \"{}\" | filter {{ .size > $min }} | get .name",
+            dir.path().display()
+        ));
+        let items = collect(execute_pipeline(stages, &mut ctx).unwrap());
+        assert_eq!(items, vec![Ok(Value::Str("big.bin".into()))]);
+
+        let err = input_error("let x = 1XB", &mut ctx);
+        assert!(err.contains("未知大小单位"), "{err}");
+        let err = input_error("let x = 9223372036854775807KiB", &mut ctx);
+        assert!(err.contains("数字超出范围"), "{err}");
+        assert!(!ctx.vars.contains_key("x"));
+    }
+
+    // ---- A: fs.write / fs.mkdir / fs.delete / fs.op-result ----
+
+    fn op_success_field(result: &Value, key: &str) -> bool {
+        match result {
+            Value::Record(fields) => matches!(fields.get(key), Some(Value::Bool(true))),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn fs_write_literal_and_pipeline_forms() {
+        let dir = TempDir::new("fs-write");
+        let file = dir.path().join("out.txt");
+        let path_text = file.display().to_string();
+        let mut ctx = context_at(dir.path());
+
+        let out = run_input_items(&format!("fs.write \"{path_text}\" \"hello\""), &mut ctx);
+        assert_eq!(out.len(), 1);
+        match &out[0] {
+            Ok(Value::Record(fields)) => {
+                assert_eq!(fields.get("type_tag"), Some(&Value::Str("fs.op-result".into())));
+                assert_eq!(fields.get("action"), Some(&Value::Str("write".into())));
+                assert_eq!(fields.get("path"), Some(&Value::Str(path_text.clone())));
+                assert_eq!(fields.get("success"), Some(&Value::Bool(true)));
+                assert_eq!(fields.get("error"), Some(&Value::Null));
+            }
+            other => panic!("期望 fs.op-result Record，得到: {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello");
+
+        // 覆盖写 + 空字符串
+        run_input_items(&format!("fs.write \"{path_text}\" \"bye\""), &mut ctx);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "bye");
+        run_input_items(&format!("fs.write \"{path_text}\" \"\""), &mut ctx);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
+
+        // 管道形式必须是恰好一个 Str
+        run_input_items("let content = \"from pipe\"", &mut ctx);
+        let out = run_input_items(&format!("$content | fs.write \"{path_text}\""), &mut ctx);
+        assert_eq!(out.len(), 1);
+        assert!(op_success_field(out[0].as_ref().unwrap(), "success"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "from pipe");
+
+        assert_eq!(
+            scan_render_mode(&parse("fs.write a b")),
+            RenderMode::Fields
+        );
+    }
+
+    #[test]
+    fn fs_write_pipeline_input_must_be_exactly_one_str() {
+        let dir = TempDir::new("fs-write-bad");
+        let file = dir.path().join("out.txt");
+        let path_text = file.display().to_string();
+        let empty = dir.dir("empty");
+        let mut ctx = context_at(dir.path());
+
+        // 0 项
+        let e = execute_input(
+            &format!("fs.list \"{}\" | fs.write \"{path_text}\"", empty.display()),
+            &mut ctx,
+        )
+        .unwrap();
+        let out = collect(e.stream);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].as_ref().unwrap_err().fatal);
+        assert!(!file.exists());
+
+        // 多个 Str
+        let e = execute_input(
+            &format!("text.lines \"a\nb\" | fs.write \"{path_text}\""),
+            &mut ctx,
+        )
+        .unwrap();
+        let out = collect(e.stream);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].as_ref().unwrap_err().fatal);
+        assert!(!file.exists());
+
+        // 非 Str（Record）
+        let e = execute_input(
+            &format!("fs.list \"{}\" | fs.write \"{path_text}\"", dir.path().display()),
+            &mut ctx,
+        )
+        .unwrap();
+        let out = collect(e.stream);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].as_ref().unwrap_err().fatal);
+        assert!(!file.exists());
+
+        // 上游 item 错误只转发、不写文件
+        let missing = dir.path().join("missing.txt");
+        let e = execute_input(
+            &format!("fs.read \"{}\" | fs.write \"{path_text}\"", missing.display()),
+            &mut ctx,
+        )
+        .unwrap();
+        let out = collect(e.stream);
+        assert_eq!(out.len(), 1);
+        assert!(!out[0].as_ref().unwrap_err().fatal);
+        assert!(!file.exists());
+
+        // 无 input、无 data → 命令级错误
+        assert!(execute_input(&format!("fs.write \"{path_text}\""), &mut ctx).is_err());
+    }
+
+    #[test]
+    fn fs_write_failure_is_an_op_result_not_an_error() {
+        let dir = TempDir::new("fs-write-fail");
+        let mut ctx = context_at(dir.path());
+        // 目标是已有目录 → fs::write 失败
+        let out = run_input_items(
+            &format!("fs.write \"{}\" \"x\"", dir.path().display()),
+            &mut ctx,
+        );
+        assert_eq!(out.len(), 1);
+        match &out[0] {
+            Ok(Value::Record(fields)) => {
+                assert_eq!(fields.get("success"), Some(&Value::Bool(false)));
+                assert!(matches!(fields.get("error"), Some(Value::Str(_))));
+                assert_eq!(fields.get("type_tag"), Some(&Value::Str("fs.op-result".into())));
+            }
+            other => panic!("期望失败的 fs.op-result Record，得到: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fs_mkdir_creates_recursively_and_reports_result() {
+        let dir = TempDir::new("fs-mkdir");
+        let nested = dir.path().join("a").join("b").join("c");
+        let nested_text = nested.display().to_string();
+        let mut ctx = context_at(dir.path());
+
+        let out = run_input_items(&format!("fs.mkdir \"{nested_text}\""), &mut ctx);
+        assert!(op_success_field(out[0].as_ref().unwrap(), "success"));
+        assert!(nested.is_dir());
+        // 已存在目录也算成功
+        let out = run_input_items(&format!("fs.mkdir \"{nested_text}\""), &mut ctx);
+        assert!(op_success_field(out[0].as_ref().unwrap(), "success"));
+
+        // 同名文件 → 失败结果，不是 Err
+        let file = dir.file("plain.txt", 1);
+        let out = run_input_items(&format!("fs.mkdir \"{}\"", file.display()), &mut ctx);
+        match &out[0] {
+            Ok(Value::Record(fields)) => {
+                assert_eq!(fields.get("success"), Some(&Value::Bool(false)));
+                assert!(matches!(fields.get("error"), Some(Value::Str(_))));
+            }
+            other => panic!("期望失败的 fs.op-result Record，得到: {other:?}"),
+        }
+        assert!(execute_input("fs.mkdir", &mut ctx).is_err());
+        assert!(execute_input("fs.mkdir a b", &mut ctx).is_err());
+
+        // create_dir_all("") 是 no-op 的 Ok，不能报成成功
+        let out = run_input_items("fs.mkdir \"\"", &mut ctx);
+        match &out[0] {
+            Ok(Value::Record(fields)) => {
+                assert_eq!(fields.get("success"), Some(&Value::Bool(false)));
+                assert!(matches!(fields.get("error"), Some(Value::Str(_))));
+            }
+            other => panic!("fs.mkdir \\\"\\\" 应是失败结果: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fs_delete_handles_file_empty_dir_and_recursive() {
+        let dir = TempDir::new("fs-delete");
+        let mut ctx = context_at(dir.path());
+
+        let file = dir.file("a.txt", 1);
+        let out = run_input_items(&format!("fs.delete \"{}\"", file.display()), &mut ctx);
+        assert!(op_success_field(out[0].as_ref().unwrap(), "success"));
+        assert!(!file.exists());
+
+        let nonempty = dir.dir("nonempty");
+        std::fs::write(nonempty.join("x.txt"), "x").unwrap();
+        let out = run_input_items(&format!("fs.delete \"{}\"", nonempty.display()), &mut ctx);
+        match &out[0] {
+            Ok(Value::Record(fields)) => {
+                assert_eq!(fields.get("success"), Some(&Value::Bool(false)));
+                assert!(matches!(fields.get("error"), Some(Value::Str(_))));
+            }
+            other => panic!("期望失败的 fs.op-result Record，得到: {other:?}"),
+        }
+        assert!(nonempty.exists(), "非空目录未加 --recursive 不能被删");
+
+        let out = run_input_items(
+            &format!("fs.delete --recursive \"{}\"", nonempty.display()),
+            &mut ctx,
+        );
+        assert!(op_success_field(out[0].as_ref().unwrap(), "success"));
+        assert!(!nonempty.exists());
+
+        let empty = dir.dir("empty");
+        let out = run_input_items(&format!("fs.delete \"{}\"", empty.display()), &mut ctx);
+        assert!(op_success_field(out[0].as_ref().unwrap(), "success"));
+        assert!(!empty.exists());
+
+        let missing = dir.path().join("missing");
+        let out = run_input_items(&format!("fs.delete \"{}\"", missing.display()), &mut ctx);
+        match &out[0] {
+            Ok(Value::Record(fields)) => {
+                assert_eq!(fields.get("success"), Some(&Value::Bool(false)));
+                assert!(matches!(fields.get("error"), Some(Value::Str(_))));
+            }
+            other => panic!("期望失败的 fs.op-result Record，得到: {other:?}"),
+        }
+
+        assert!(execute_input("fs.delete", &mut ctx).is_err());
+        assert!(execute_input("fs.delete a b", &mut ctx).is_err());
+        assert!(execute_input("fs.delete --nope a", &mut ctx).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fs_delete_removes_directory_junction_without_touching_target() {
+        let dir = TempDir::new("fs-delete-junction");
+        let target = dir.dir("target");
+        std::fs::write(target.join("keep.txt"), "keep").unwrap();
+        let link = dir.path().join("link");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "创建 junction 失败");
+        assert!(link.exists());
+        let mut ctx = context_at(dir.path());
+
+        let out = run_input_items(&format!("fs.delete \"{}\"", link.display()), &mut ctx);
+        assert!(op_success_field(out[0].as_ref().unwrap(), "success"));
+        assert!(!link.exists(), "junction 链接应被移除");
+        assert!(target.join("keep.txt").exists(), "目标内容必须保留");
+
+        // --recursive 对目录链接同样只删链接
+        let link2 = dir.path().join("link2");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link2)
+            .arg(&target)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "创建第二个 junction 失败");
+        let out = run_input_items(
+            &format!("fs.delete --recursive \"{}\"", link2.display()),
+            &mut ctx,
+        );
+        assert!(op_success_field(out[0].as_ref().unwrap(), "success"));
+        assert!(!link2.exists());
+        assert!(target.join("keep.txt").exists());
+    }
+
+    // ---- B: fs.glob / text.grep ----
+
+    fn collected_names(items: &[Result<Value, StreamError>]) -> Vec<String> {
+        items
+            .iter()
+            .map(|item| match item {
+                Ok(Value::Record(fields)) => match fields.get("name") {
+                    Some(Value::Str(s)) => s.clone(),
+                    other => panic!("缺少 name: {other:?}"),
+                },
+                other => panic!("期望 fs.entry，得到: {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fs_glob_matches_star_question_and_globstar() {
+        let dir = TempDir::new("fs-glob");
+        dir.file("README.md", 1);
+        dir.file("a1.txt", 1);
+        dir.file("a12.txt", 1);
+        let src = dir.dir("src");
+        std::fs::write(src.join("lib.rs"), "x").unwrap();
+        std::fs::write(src.join("main.rs"), "x").unwrap();
+        let sub = src.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("mod.rs"), "x").unwrap();
+        let mut ctx = context_at(dir.path());
+
+        let simple = format!(
+            "fs.glob \"{}\"",
+            dir.path().join("src").join("*.rs").display()
+        );
+        let out = run_input_items(&simple, &mut ctx);
+        assert_eq!(collected_names(&out), vec!["lib.rs", "main.rs"]);
+        for item in &out {
+            match item.as_ref().unwrap() {
+                Value::Record(fields) => {
+                    assert_eq!(
+                        fields.get("type_tag"),
+                        Some(&Value::Str("fs.entry".into()))
+                    );
+                    assert_eq!(fields.get("type"), Some(&Value::Str("File".into())));
+                }
+                other => panic!("期望 fs.entry，得到: {other:?}"),
+            }
+        }
+
+        let deep = format!(
+            "fs.glob \"{}\"",
+            dir.path().join("src").join("**").join("*.rs").display()
+        );
+        let out = run_input_items(&deep, &mut ctx);
+        assert_eq!(collected_names(&out), vec!["lib.rs", "main.rs", "mod.rs"]);
+
+        let question = format!(
+            "fs.glob \"{}\"",
+            dir.path().join("a?.txt").display()
+        );
+        let out = run_input_items(&question, &mut ctx);
+        assert_eq!(collected_names(&out), vec!["a1.txt"]);
+
+        let none = format!(
+            "fs.glob \"{}\"",
+            dir.path().join("src").join("*.txt").display()
+        );
+        assert!(run_input_items(&none, &mut ctx).is_empty());
+        let missing = format!(
+            "fs.glob \"{}\"",
+            dir.path().join("nope").join("*.rs").display()
+        );
+        assert!(run_input_items(&missing, &mut ctx).is_empty());
+        assert!(execute_input("fs.glob", &mut ctx).is_err());
+        assert!(execute_input("fs.glob a b", &mut ctx).is_err());
+        assert_eq!(scan_render_mode(&parse("fs.glob *.rs")), RenderMode::Name);
+    }
+
+    #[test]
+    fn text_grep_in_option_matches_literal_and_reports_line_numbers() {
+        let dir = TempDir::new("text-grep-in");
+        let f1 = dir.path().join("notes.txt");
+        let f2 = dir.path().join("other.txt");
+        std::fs::write(&f1, "alpha\nBeta TODO\ngamma TODO TODO\r\nlast\n").unwrap();
+        std::fs::write(&f2, "nothing\n").unwrap();
+        let mut ctx = context_at(dir.path());
+
+        let cmd = format!(
+            "text.grep --pattern TODO --in \"{}\" \"{}\"",
+            f1.display(),
+            f2.display()
+        );
+        let e = execute_input(&cmd, &mut ctx).unwrap();
+        assert_eq!(e.mode, RenderMode::Fields);
+        let out = collect(e.stream);
+        assert_eq!(out.len(), 2);
+        let expect_lines = ["Beta TODO", "gamma TODO TODO"];
+        for (i, item) in out.iter().enumerate() {
+            match item {
+                Ok(Value::Record(fields)) => {
+                    assert_eq!(fields.get("type_tag"), Some(&Value::Str("text.match".into())));
+                    assert_eq!(fields.get("path"), Some(&Value::Str(f1.display().to_string())));
+                    assert_eq!(fields.get("line_no"), Some(&Value::Int(i as i64 + 2)));
+                    assert_eq!(fields.get("line"), Some(&Value::Str(expect_lines[i].into())));
+                }
+                other => panic!("期望 text.match Record，得到: {other:?}"),
+            }
+        }
+
+        // 字面子串、区分大小写
+        let lower = format!("text.grep --pattern todo --in \"{}\"", f1.display());
+        assert!(run_input_items(&lower, &mut ctx).is_empty());
+        // --in 可在 --pattern 之前
+        let reorder = format!(
+            "text.grep --in \"{}\" --pattern TODO",
+            f1.display()
+        );
+        assert_eq!(run_input_items(&reorder, &mut ctx).len(), 2);
+    }
+
+    #[test]
+    fn text_grep_consumes_glob_and_str_paths() {
+        let dir = TempDir::new("text-grep-pipe");
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&a, "first\nneedle here\n").unwrap();
+        std::fs::write(&b, "needle two\nnothing\nneedle three\n").unwrap();
+        std::fs::write(dir.path().join("skip.bin"), "needle").unwrap();
+        let mut ctx = context_at(dir.path());
+
+        let cmd = format!(
+            "fs.glob \"{}\" | filter {{ .type == File }} | text.grep --pattern needle",
+            dir.path().join("*.txt").display()
+        );
+        let e = execute_input(&cmd, &mut ctx).unwrap();
+        assert_eq!(e.mode, RenderMode::Fields);
+        let out = collect(e.stream);
+        let got: Vec<(String, i64, String)> = out
+            .into_iter()
+            .map(|item| match item.unwrap() {
+                Value::Record(fields) => (
+                    match fields.get("path") {
+                        Some(Value::Str(s)) => s.clone(),
+                        other => panic!("缺少 path: {other:?}"),
+                    },
+                    match fields.get("line_no") {
+                        Some(Value::Int(n)) => *n,
+                        other => panic!("缺少 line_no: {other:?}"),
+                    },
+                    match fields.get("line") {
+                        Some(Value::Str(s)) => s.clone(),
+                        other => panic!("缺少 line: {other:?}"),
+                    },
+                ),
+                other => panic!("期望 text.match，得到: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (a.display().to_string(), 2, "needle here".into()),
+                (b.display().to_string(), 1, "needle two".into()),
+                (b.display().to_string(), 3, "needle three".into()),
+            ]
+        );
+
+        // Str 路径也可作为管道输入
+        let mut str_ctx = context_at(dir.path());
+        run_input_items(&format!("let p = \"{}\"", a.display()), &mut str_ctx);
+        let out = run_input_items("$p | text.grep --pattern needle", &mut str_ctx);
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn text_grep_error_handling_and_usage() {
+        let dir = TempDir::new("text-grep-errors");
+        let good = dir.path().join("good.txt");
+        std::fs::write(&good, "needle\n").unwrap();
+        let missing = dir.path().join("missing.txt");
+        let mut ctx = context_at(dir.path());
+
+        // 一个文件打不开是 item 错误，后面的文件照样搜
+        let cmd = format!(
+            "text.grep --pattern needle --in \"{}\" \"{}\"",
+            missing.display(),
+            good.display()
+        );
+        let e = execute_input(&cmd, &mut ctx).unwrap();
+        let out = collect(e.stream);
+        assert_eq!(out.len(), 2);
+        let err = out[0].as_ref().unwrap_err();
+        assert!(!err.fatal);
+        assert!(err.message.contains("text.grep:"));
+        assert!(out[1].is_ok());
+
+        // 非路径 Record / 非 Str 输入是 fatal
+        let e = execute_input("let n = 10", &mut ctx).unwrap();
+        assert!(collect(e.stream).is_empty());
+        let e = execute_input("$n | text.grep --pattern needle", &mut ctx).unwrap();
+        let out = collect(e.stream);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].as_ref().unwrap_err().fatal);
+
+        assert!(execute_input("text.grep", &mut ctx).is_err());
+        assert!(execute_input("text.grep --pattern needle", &mut ctx).is_err());
+        assert!(execute_input("text.grep --pattern", &mut ctx).is_err());
+        assert!(execute_input("text.grep --nope x --in a", &mut ctx).is_err());
+        assert!(execute_input("text.grep --pattern x --in", &mut ctx).is_err());
+        assert_eq!(
+            scan_render_mode(&parse("text.grep --pattern x --in a")),
+            RenderMode::Fields
+        );
+    }
+
+    // ---- C: process.list / sys.info ----
+
+    #[test]
+    fn process_list_and_sys_info_dispatch() {
+        let mut ctx = context_at(std::path::Path::new("."));
+        let e = execute_input("sys.info", &mut ctx).unwrap();
+        assert_eq!(e.mode, RenderMode::Fields);
+        let out = collect(e.stream);
+        assert_eq!(out.len(), 1);
+        match &out[0] {
+            Ok(Value::Record(fields)) => {
+                assert_eq!(fields.get("type_tag"), Some(&Value::Str("sys.info".into())));
+                assert!(matches!(fields.get("arch"), Some(Value::Str(_))));
+                assert!(matches!(fields.get("uptime"), Some(Value::Int(_))));
+            }
+            other => panic!("期望 sys.info Record，得到: {other:?}"),
+        }
+
+        let e = execute_input("process.list", &mut ctx).unwrap();
+        assert_eq!(e.mode, RenderMode::Fields);
+        let out = collect(e.stream);
+        assert!(out.len() > 1);
+        assert!(out.iter().all(|r| r.is_ok()));
+        let me = std::process::id() as i64;
+        let mut found_me = false;
+        for item in &out {
+            if let Ok(Value::Record(fields)) = item {
+                assert_eq!(
+                    fields.get("type_tag"),
+                    Some(&Value::Str("process.info".into()))
+                );
+                if matches!(fields.get("pid"), Some(Value::Int(pid)) if *pid == me) {
+                    found_me = true;
+                }
+            }
+        }
+        assert!(found_me);
+
+        assert!(execute_input("sys.info extra", &mut ctx).is_err());
+        assert!(execute_input("process.list extra", &mut ctx).is_err());
     }
 }

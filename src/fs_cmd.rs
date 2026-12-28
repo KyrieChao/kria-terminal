@@ -33,6 +33,98 @@ pub fn fs_read(path: &str) -> Stream {
     }
 }
 
+/// 写操作统一结果：I/O 失败也是正常 Record（success=false + error），而不是 Err
+fn op_result(action: &str, path: &str, outcome: io::Result<()>) -> Value {
+    let (success, error) = match outcome {
+        Ok(()) => (true, Value::Null),
+        Err(e) => (false, Value::Str(e.to_string())),
+    };
+    let mut fields = BTreeMap::new();
+    fields.insert("type_tag".to_string(), Value::Str("fs.op-result".to_string()));
+    fields.insert("action".to_string(), Value::Str(action.to_string()));
+    fields.insert("path".to_string(), Value::Str(path.to_string()));
+    fields.insert("success".to_string(), Value::Bool(success));
+    fields.insert("error".to_string(), error);
+    Value::Record(fields)
+}
+
+/// fs.write 的字面量形式：覆盖写 UTF-8 文本（不 append、不自动建父目录）
+pub fn fs_write(path: &str, data: &str) -> Value {
+    op_result("write", path, fs::write(path, data))
+}
+
+/// fs.write 的管道形式：必须恰好一个 Str 项；否则产出 fatal 错误且不写文件
+pub fn fs_write_from_stream(input: Stream, path: &str) -> Stream {
+    let mut items = Vec::new();
+    let mut errors = Vec::new();
+    for item in input {
+        match item {
+            Ok(v) => items.push(v),
+            Err(e) => errors.push(e),
+        }
+    }
+    if !errors.is_empty() {
+        return Box::new(errors.into_iter().map(Err));
+    }
+    let data = match items.as_slice() {
+        [Value::Str(s)] => s.clone(),
+        [other] => {
+            return Box::new(std::iter::once(Err(StreamError::fatal(format!(
+                "fs.write: 管道输入不是 Str: {other:?}"
+            )))));
+        }
+        _ => {
+            return Box::new(std::iter::once(Err(StreamError::fatal(format!(
+                "fs.write: 管道输入需要恰好一个 Str 项（实际 {} 项）",
+                items.len()
+            )))));
+        }
+    };
+    Box::new(std::iter::once(Ok(fs_write(path, &data))))
+}
+
+/// fs.mkdir：递归创建目录；目录已存在算成功，同名文件则失败结果
+pub fn fs_mkdir(path: &str) -> Value {
+    let outcome = if path.is_empty() {
+        // create_dir_all("") 是 no-op 的 Ok，不能把“什么都没建”报成成功
+        Err(io::Error::new(io::ErrorKind::InvalidInput, "路径为空"))
+    } else {
+        fs::create_dir_all(path)
+    };
+    op_result("mkdir", path, outcome)
+}
+
+/// fs.delete：默认只删文件/链接或空目录；非空目录必须 recursive=true（remove_dir_all）
+pub fn fs_delete(path: &str, recursive: bool) -> Value {
+    let outcome = (|| -> io::Result<()> {
+        let md = fs::symlink_metadata(path)?;
+        let ft = md.file_type();
+        if ft.is_dir() {
+            if recursive {
+                fs::remove_dir_all(path)
+            } else {
+                fs::remove_dir(path)
+            }
+        } else {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::FileTypeExt;
+                // 目录符号链接 / junction：只移除链接本身，不递归目标
+                if ft.is_symlink_dir() {
+                    return fs::remove_dir(path);
+                }
+            }
+            fs::remove_file(path)
+        }
+    })();
+    op_result("delete", path, outcome)
+}
+
+/// 供 fs.glob / text.grep 把任意路径变成与 fs.stat 同形的 fs.entry（不跟随符号链接）
+pub fn record_for_path(path: &Path, project_root: &Path) -> Result<Value, String> {
+    stat_one(&path.to_string_lossy(), project_root)
+}
+
 /// fs.stat：对每个路径产出一项；单个路径失败只产生一个 Err 项，不中断其余路径
 pub fn fs_stat(paths: Vec<String>, project_root: &Path) -> Stream {
     let root = project_root.to_path_buf();

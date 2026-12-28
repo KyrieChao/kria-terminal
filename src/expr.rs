@@ -57,6 +57,22 @@ fn scan_ident_path(cs: &[char], i: &mut usize) -> Option<Vec<String>> {
     Some(path)
 }
 
+/// 单位字面量的字节倍率：KB/MB/... 为 1000 进制，KiB/MiB/... 为 1024 进制
+fn size_unit_factor(suffix: &str) -> Option<i64> {
+    Some(match suffix {
+        "B" => 1,
+        "KB" => 1_000,
+        "MB" => 1_000_000,
+        "GB" => 1_000_000_000,
+        "TB" => 1_000_000_000_000,
+        "KiB" => 1024,
+        "MiB" => 1_048_576,
+        "GiB" => 1_073_741_824,
+        "TiB" => 1_099_511_627_776,
+        _ => return None,
+    })
+}
+
 fn lex_expr(s: &str) -> Result<Vec<ETok>, String> {
     let cs: Vec<char> = s.chars().collect();
     let mut out = Vec::new();
@@ -175,7 +191,20 @@ fn lex_expr(s: &str) -> Result<Vec<ETok>, String> {
                     .iter()
                     .collect::<String>()
                     .parse()
-                    .map_err(|_| "数字解析失败".to_string())?;
+                    .map_err(|_| "数字超出范围".to_string())?;
+                // 紧跟数字的字母后缀是大小单位（1MiB / 1MB ...）
+                let suffix_start = i;
+                while i < cs.len() && cs[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                let suffix: String = cs[suffix_start..i].iter().collect();
+                let n = if suffix.is_empty() {
+                    n
+                } else {
+                    let factor = size_unit_factor(&suffix)
+                        .ok_or_else(|| format!("未知大小单位: {suffix}"))?;
+                    n.checked_mul(factor).ok_or_else(|| "数字超出范围".to_string())?
+                };
                 out.push(ETok::Int(n));
             }
             c if c.is_alphabetic() || c == '_' => {
@@ -543,6 +572,44 @@ mod tests {
         let scalar = fields(&[("x", Value::Int(1))]);
         let err = eval_with_vars(&parse_expr("$x.y").unwrap(), &f, &scalar).unwrap_err();
         assert!(err.contains("不是 Record"), "错误信息: {err}");
+    }
+
+    #[test]
+    fn unit_size_literals_use_binary_and_decimal_bases() {
+        let f = fields(&[]);
+        let vars = fields(&[]);
+        for (src, expect) in [
+            ("1B", 1),
+            ("1KB", 1_000),
+            ("1MB", 1_000_000),
+            ("1GB", 1_000_000_000),
+            ("1KiB", 1024),
+            ("1MiB", 1_048_576),
+            ("2GiB", 2 * 1_073_741_824),
+            ("1TiB", 1_099_511_627_776),
+        ] {
+            assert_eq!(
+                eval_with_vars(&parse_expr(src).unwrap(), &f, &vars).unwrap(),
+                Value::Int(expect),
+                "{src}"
+            );
+        }
+        let ast = parse_expr(".size > 1MiB").unwrap();
+        let f = fields(&[("size", Value::Int(1_048_577))]);
+        assert_eq!(
+            eval_with_vars(&ast, &f, &vars).unwrap(),
+            Value::Bool(true)
+        );
+    }
+
+    #[test]
+    fn unit_size_literals_reject_unknown_suffix_and_overflow() {
+        let err = parse_expr("1XB").unwrap_err();
+        assert!(err.contains("未知大小单位"), "{err}");
+        let err = parse_expr("9223372036854775807KiB").unwrap_err();
+        assert!(err.contains("数字超出范围"), "{err}");
+        let err = parse_expr("9223372036854775808B").unwrap_err();
+        assert!(err.contains("数字超出范围"), "{err}");
     }
 
     #[test]

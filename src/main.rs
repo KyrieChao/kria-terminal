@@ -14,8 +14,10 @@ mod pipeline;
 mod protocol;
 mod render;
 mod run_cmd;
+mod search;
 mod session;
 mod syntax;
+mod sys_cmd;
 #[cfg(test)]
 mod test_support;
 mod value;

@@ -257,6 +257,7 @@ fn insert_path(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SortKind {
     Int,
+    Float,
     Str,
     Bool,
 }
@@ -264,6 +265,8 @@ enum SortKind {
 fn sortable_kind(v: &Value) -> Option<SortKind> {
     match v {
         Value::Int(_) => Some(SortKind::Int),
+        // NaN 没有顺序：判为不可排序（fatal），不能拿 Equal 把流静默当成有序
+        Value::Float(f) if !f.is_nan() => Some(SortKind::Float),
         Value::Str(_) => Some(SortKind::Str),
         Value::Bool(_) => Some(SortKind::Bool),
         _ => None,
@@ -277,6 +280,7 @@ fn cmp_sort_keys(a: &Value, b: &Value) -> Ordering {
         (Value::Null, _) => Ordering::Less,
         (_, Value::Null) => Ordering::Greater,
         (Value::Int(x), Value::Int(y)) => x.cmp(y),
+        (Value::Float(x), Value::Float(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
         (Value::Str(x), Value::Str(y)) => x.cmp(y),
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
         // 调用前已校验非空键同类型，这里只是防御性兜底
@@ -285,7 +289,7 @@ fn cmp_sort_keys(a: &Value, b: &Value) -> Ordering {
 }
 
 /// 按字段排序（障碍算子）：收齐上游后稳定排序，可 `--desc`；
-/// 升序时 Null 排最前、降序时排最后；非空键必须同为 Int / Str / Bool 之一。
+/// 升序时 Null 排最前、降序时排最后；非空键必须同为 Int / Float / Str / Bool 之一（NaN 不可排序，fatal）。
 /// 项错误先转发；求值错误（缺字段、非 Record、混合类型、不可排序）产出后停流且不产出排序结果。
 pub fn sort_by_stream(mut input: Stream, field: Vec<String>, desc: bool) -> Stream {
     let mut pending: std::collections::VecDeque<Result<Value, StreamError>> =
@@ -911,6 +915,32 @@ mod tests {
         assert_eq!(sorted.len(), 2, "不能产出排序结果: {sorted:?}");
         assert_eq!(sorted[0], Err(StreamError::item("io-1")));
         assert!(sorted[1].as_ref().unwrap_err().fatal);
+    }
+
+    #[test]
+    fn sort_by_supports_float_keys() {
+        let make = || {
+            ok_stream(vec![
+                rec(&[("cpu", Value::Float(2.5))]),
+                rec(&[("cpu", Value::Float(0.5))]),
+            ])
+        };
+        let out = collect(sort_by_stream(make(), field_path(".cpu"), false));
+        assert_eq!(out[0], Ok(rec(&[("cpu", Value::Float(0.5))])));
+    }
+
+    #[test]
+    fn sort_by_rejects_nan_float_key() {
+        let input = ok_stream(vec![
+            rec(&[("cpu", Value::Float(2.0))]),
+            rec(&[("cpu", Value::Float(f64::NAN))]),
+            rec(&[("cpu", Value::Float(1.0))]),
+        ]);
+        let out = collect(sort_by_stream(input, field_path(".cpu"), false));
+        assert_eq!(out.len(), 1, "NaN 应使整个排序停流，不能静默假装有序: {out:?}");
+        let err = out[0].as_ref().unwrap_err();
+        assert!(err.fatal);
+        assert!(err.message.contains("不可排序"));
     }
 
     #[test]

@@ -139,17 +139,21 @@ fs.list "."
 ```
 syntax.rs     Stage / Arg{Word,Path,Quoted,Block} + split_stages / tokenize / parse
 path.rs       is_path_like 跨平台路径形态识别（PathStyle::{Auto,Posix,Windows,Any}）
-value.rs      Value{Null,Bool,Int,Str,List,Record} + Stream + StreamError{message,fatal} + CmpOp + compare（Null 比较语义）+ to_json
+value.rs      Value{Null,Bool,Int,Float,Str,List,Record} + Stream + StreamError{message,fatal} + CmpOp + compare（Null 比较语义）+ to_json
 expr.rs       Expr / ETok / lex_expr / ExprParser / parse_expr / eval_with_vars（filter/stat 条件）
               + parse_field_path / parse_var_path（`.a.b` / `$a.b`）+ get_path / get_var（嵌套取值）；裸字段报错
+              + 单位字面量（1KiB=1024 / 1MiB=1024^2；1KB=1000 / 1MB=1000^2 …）
 context.rs    Context{project_root, vars: BTreeMap<String, Value>}（discover / cd）、find_project_root、relative_under、home_dir
-fs_cmd.rs     fs.list / fs.stat / fs.read → Stream；metadata_to_record；mode_string；format_time（本地时区）
+fs_cmd.rs     fs.list / fs.stat / fs.read → Stream；fs.write / fs.mkdir / fs.delete → fs.op-result；
+              fs_write_from_stream（恰好一个 Str）；record_for_path（供 glob/grep）；metadata_to_record；mode_string；format_time（本地时区）
 ops.rs        filter_stream（带变量环境）/ take_stream（惰性适配器）/ count_stream / pick_stream /
               get_stream / sort_by_stream（障碍算子）/ lines_stream（text.lines）
 pipeline.rs   execute_input（语句级入口：let 或管道）+ execute_pipeline（返回惰性 Stream）+ scan_render_mode
               + run_input（execute_input + render 的薄壳）
 render.rs     RenderMode{Name,Detail,Fields} + render_stream / detail_line / fields_block
 run_cmd.rs    run_command：External Batch，直接 Command 子进程，产出 command.result Record
+search.rs     fs.glob（*、?、** 匹配 + 有限定起点遍历，产出 fs.entry）+ text_grep（字面子串逐行，产出 text.match）
+sys_cmd.rs    process.list（process.info 流，按 pid 升序，cpu_percent Float）+ sys.info（os/release/hostname/arch/uptime）
 ```
 
 ### 会话与 Agent 入口（与人类入口共用同一执行引擎）
@@ -169,10 +173,10 @@ client.rs     --list（存活探测并清理死会话）、--attach（交互式 
 
 **架构要点**：`exec_in_session` 与本地 REPL 都走 `pipeline::execute_input` →（`let` 则单独处理）`execute_pipeline`，这是“两个入口、一个引擎”的落地方式；`execute_pipeline` 只负责分派与串流、返回 `Stream`，渲染与 stdout 在 `pipeline::run_input` / `render_stream`；客户端 `client.rs` 的 `print_exec_result` 是从 JSON 重新还原 Name/Detail/Fields 渲染（daemon 返回 JSON，不返回预渲染文本）。daemon 返回的 `cwd` 目前取 `std::env::current_dir()`（进程级），而 `cd` 在 `Context::cd` 里也是 `set_current_dir`，两者一致但意味着会话 cwd 是进程全局的。
 
-已实现命令与算子：`fs.list [path]`（默认 `.`）、`fs.read <path>`、`fs.stat <path...>`、`cd [path]`、`pwd`、`filter { 条件 }`、`stat [{ 条件 }]`（`ls -l` 风格详情视图）、`take <n>`、`count`、`pick .f1 .f2 ...`、`get .field`、`sort-by .field [--desc]`、`text.lines [字符串]`、`run <program> <args...>`、`let name = ...`、`vars list/get/clear`、`exit`。
+已实现命令与算子：`fs.list [path]`（默认 `.`）、`fs.read <path>`、`fs.write <path> [data]`、`fs.mkdir <path>`、`fs.delete <path> [--recursive]`、`fs.stat <path...>`、`fs.glob <pattern>`、`cd [path]`、`pwd`、`filter { 条件 }`、`stat [{ 条件 }]`（`ls -l` 风格详情视图）、`take <n>`（数值可用 `$变量`）、`count`、`pick .f1 .f2 ...`、`get .field`、`sort-by .field [--desc]`、`text.lines [字符串]`、`text.grep --pattern <p> [--in <file>...]`、`run <program> <args...>`、`process.list`、`sys.info`、`let name = ...`、`vars list/get/clear`、`exit`。
 `fs.entry` 字段：`type_tag`（固定 `"fs.entry"`，领域对象标签）、`name`、`path`（绝对路径）、`relative_path`（相对项目根；根探测优先级：`.kria_terminal.toml` 显式文件 → `.git`/`Cargo.toml`/`package.json` 等标记 → cwd 回退）、`size`、`type`（`File`/`Dir`/`Symlink`）、`mode`（权限位 `Int`，八进制权限值在 JSON 里表现为十进制）、`modified`、`accessed`、`created`、`symlink_target`（时间字段缺省/非链接/跨盘符为 `Null`；`fs.stat` 与 `fs.list` 都不跟随符号链接）。`readonly` 已删除——可由 `mode` 推出。人侧渲染把 `mode` 位转回 rwx 串。
 
-**算子语义（已实现）**：字段引用强制 `.field` 并支持 `.a.b`；`pick` 产出只含所选字段的普通 Record（不自动保留 `type_tag`，显式选 `.type_tag` 时照常保留）；`count` 产出 `Int`；`get` 逐项取字段值；`take` 凑够 n 项即短路；`count` / `sort-by` 收齐上游，`sort-by` 稳定排序且升序 `Null` 最前、降序最后，非空键必须同类型（Int / Str / Bool）。
+**算子语义（已实现）**：字段引用强制 `.field` 并支持 `.a.b`；`pick` 产出只含所选字段的普通 Record（不自动保留 `type_tag`，显式选 `.type_tag` 时照常保留）；`count` 产出 `Int`；`get` 逐项取字段值；`take` 凑够 n 项即短路；`count` / `sort-by` 收齐上游，`sort-by` 稳定排序且升序 `Null` 最前、降序最后，非空键必须同类型（Int / Float / Str / Bool；NaN 不可排序）；`Value::Float` 支持 JSON 数字、比较与排序（暂无浮点字面量）。
 
 **错误语义（已实现）**：`StreamError { message, fatal }` 区分两类错误。源项 I/O 错误是项错误（`item`，产出 Err 后继续，如 `fs.stat` 个别路径失败）；算子求值错误是程序错误（`fatal`，产出 Err 后停流，不产出排序/投影的半截结果）；上游 Err 原样透传并保留类别，下游遇 `fatal` 也停止拉取；障碍算子转发途中项错误，遇 `fatal` 只转发错误、不产出计数/排序结果；`take` 按流项计数（Err 也占名额）。
 
@@ -188,6 +192,21 @@ client.rs     --list（存活探测并清理死会话）、--attach（交互式 
   `type_tag`、`program`、`args: List<Str>`、`exit_code: Int|Null`、`success: Bool`、`stdout`、`stderr`、`duration_ms`。
   非零退出码是正常结果（`success=false`），只有进程起不来才是 item 错误。无超时、无安全分级。
 
+**写侧 / 搜索 / 系统信息 / 语法（已实现）**：
+- 写操作：`fs.write <path> [data]`（字面量或管道恰好一个 `Str`，0/多项/非 Str 是 fatal 不写；上游 Err 只转发不写）、
+  `fs.mkdir <path>`（create_dir_all，已存在目录成功）、`fs.delete <path> [--recursive]`（默认文件/空目录；非空目录需显式 --recursive）。
+  都产出 `fs.op-result`：`type_tag`、`action`("write"/"mkdir"/"delete")、`path`、`success`、`error`(Str|Null)；
+  I/O 失败是 `success:false` 的 Record，不是 Err；mode Fields。暂无人工确认，`--recursive` 是唯一保护。
+- `fs.glob <pattern>`：`*`（段内任意）、`?`（单字符）、整段 `**`（零或多段目录）；从第一个通配符之前的字面目录开始递归，
+  `/` 与 `\` 分隔符归一化；不跟随 symlink 目录；返回匹配的文件与目录（`fs.entry`，按路径排序）；无匹配 → 空流；mode Name。
+- `text.grep --pattern <p> [--in <file>...]`：字面子串（非正则、区分大小写），逐行 `str::lines()`，产出 `text.match`
+  （`type_tag`、`path`、`line_no` 从 1 起、`line`）；`--in` 给文件路径（不递归目录），否则消费管道里的 `Str` 路径或带 `path` 的 Record；
+  文件打不开/非 UTF-8 是 item 错误继续，非路径输入 fatal；mode Fields。
+- `process.list`：每个进程一条 `process.info`（`type_tag`、`pid`、`ppid`、`name`、`cmdline: List<Str>`、`state`、`mem_bytes`、`cpu_percent: Float`），
+  按 pid 升序；sysinfo 需约 200ms 采样两次。`sys.info`：`type_tag`、`os`、`release`、`hostname`、`arch`、`uptime`（秒）。均拒绝参数、mode Fields。
+- 单位字面量：`B`=1；`KB/MB/GB/TB`=1000 进制；`KiB/MiB/GiB/TiB`=1024 进制；结为 `Value::Int` 字节数；未知后缀/溢出报错；
+  只用于表达式/let（不经参数分词）。`take` 的个数参数可用 `$变量`（>=0 的 Int，支持 `$cfg.n`），其它算子参数尚不支持。
+
 ### 会话与 Agent 运行时约定
 
 - 会话元数据注册表：`~/.kria/sessions/<id>.json`（`KRIA_SESSION_DIR` 覆盖），daemon 启动写入、`--free` 或退出时删除。会话 id 形如 `s-<pid>-<时间戳低位>`。
@@ -199,7 +218,7 @@ client.rs     --list（存活探测并清理死会话）、--attach（交互式 
 
 ### 测试布局
 
-- 单元测试写在**模块内部**（`#[cfg(test)] mod tests`）：`path.rs`（路径形态）、`expr.rs`（字段/变量规则、嵌套求值）、`ops.rs`（算子惰性与错误语义、text.lines）、`pipeline.rs`（分派、渲染模式、`let`/`vars`、`fs.read`/`text.lines`、`run` 分派、临时目录端到端）、`run_cmd.rs`（外部命令结果/退出码）、`value.rs`（List to_json）、`render.rs`、`client.rs`（字段块格式化）。测试专用工具在 `src/test_support.rs`（`#[cfg(test)]`）。会话 / IPC / daemon 侧目前没有自动化测试（由手工 `--agent` 实跑覆盖）。
+- 单元测试写在**模块内部**（`#[cfg(test)] mod tests`）：`path.rs`（路径形态）、`expr.rs`（字段/变量规则、嵌套求值、单位字面量）、`ops.rs`（算子惰性与错误语义、text.lines、Float 排序）、`pipeline.rs`（分派、渲染模式、`let`/`vars`、`fs.read`/`text.lines`、`run`、写侧、glob/grep、process.list/sys.info 等临时目录端到端）、`run_cmd.rs`、`search.rs`（glob 匹配）、`sys_cmd.rs`（process.list/sys.info）、`value.rs`（List/Float to_json）、`render.rs`、`client.rs`（字段块格式化）。测试专用工具在 `src/test_support.rs`（`#[cfg(test)]`）。会话 / IPC / daemon 侧目前没有自动化测试（由手工 `--agent` 实跑覆盖）。
 - crate 是 **bin-only**（无 `src/lib.rs`），测试过滤直接 `cargo test <子串>`，**不要用 `--lib` / `--bin`**。
 
 ### 参考文档

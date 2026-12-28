@@ -9,7 +9,7 @@
 - 字段引用 `.field`，变量引用 `$var`，枚举 `PascalCase`，不靠上下文猜。
 - Security 分级：`safe`（直接执行）/ `dangerous`（人工确认）/ `destructive`（强制人工确认）。
 - 当前已实现的语义以 `README.md` 为准（`pick` 的投影是普通 Record，不自动保留 `type_tag`；显式选 `.type_tag` 时照常保留）。
-  已实现范围包括本文件的 `fs.read`、`let` / `vars`、`run`、`text.lines`，以及全部 P0 算子；其余命令仍是规划。
+  已实现范围包括本文件的 `fs.list` / `fs.stat` / `fs.read` / `fs.write` / `fs.mkdir` / `fs.delete` / `fs.glob`、`let` / `vars`、`run`、`text.lines` / `text.grep`、`process.list`、`sys.info`，以及全部 P0 算子；其余命令仍是规划。
 
 ---
 
@@ -20,10 +20,10 @@
 | `fs.list <path>` | P0 | 列目录 | — | `List<fs.entry>` |
 | `fs.stat <path>` | P0 | 单个文件信息 | — | `fs.entry` |
 | `fs.read <path>` | P0 | 读文本 | — | `Str` |
-| `fs.write <path> <data>` | P0 | 写文件 | 可接管道 | `fs.op-result` |
-| `fs.delete <path>` | P0 | 删文件/目录 | — | `fs.op-result` |
+| `fs.write <path> [data]` | P0 | 覆盖写 UTF-8；给 data 用字面量，否则管道恰好一个 Str | 可接管道 | `fs.op-result` |
+| `fs.delete <path> [--recursive]` | P0 | 删文件/空目录；非空目录需显式 `--recursive` | — | `fs.op-result` |
 | `fs.mkdir <path>` | P0 | 建目录 | — | `fs.op-result` |
-| `fs.glob <pattern>` | P1 | 按模式找文件 | — | `List<fs.entry>` |
+| `fs.glob <pattern>` | P1 | 按模式找路径（`*` / `?` / `**`；文件与目录都返回） | — | `fs.entry` 流 |
 | `fs.exists <path>` | P1 | 是否存在 | — | `Bool` |
 
 ### `fs.entry`
@@ -47,7 +47,11 @@
 
 ### `fs.op-result`
 
-文件操作成功/失败结果（字段待具体实现时补全，至少含 `success`、`path`、`error`）。
+已实现：`type_tag: "fs.op-result"`、`action: "write" | "mkdir" | "delete"`、`path`（调用时给的路径串）、
+`success: Bool`、`error: Str | Null`。I/O 失败是 `success:false` 的正常 Record，不是 Err；
+用法错误才是命令级 Err。`fs.write` 的管道输入不是恰好一个 Str 时是 fatal 且不写文件；
+`fs.mkdir` 递归创建（`create_dir_all`）；`fs.delete` 默认只删文件/链接或空目录，`--recursive` 删非空目录（无人工确认，危险）。
+`fs.glob` 不跟随符号链接目录，按路径排序；无匹配为空流；mode Name。
 
 ---
 
@@ -70,6 +74,9 @@
 | `state` | `Str` | 运行状态（running / sleeping / ...） |
 | `mem_bytes` | `Int` | 内存占用 |
 | `cpu_percent` | `Float` | CPU 占用百分比 |
+
+`process.list` 已实现：每条 `process.info` 另带 `type_tag: "process.info"`，`cmdline` 固定为 `List<Str>`，按 pid 升序；
+CPU% 需要两次采样（可能约 200ms）。当前没有 `process.get` / `process.kill`。
 
 ---
 
@@ -110,7 +117,7 @@
 
 ### 系统对象字段（概要）
 
-- `sys.info`：`os`、`release`、`hostname`、`arch`、`uptime`
+- `sys.info`（已实现）：`os`、`release`、`hostname`、`arch`、`uptime`，另带 `type_tag: "sys.info"`；取不到的字符串为空串，`uptime` 为秒（Int）
 - `sys.memory`：`total`、`available`、`cached`、`swap_total`、`swap_free`
 - `sys.cpu`：`cores`、`per_core_load`、`freq_mhz`
 - `sys.disk`：`mount`、`total`、`used`、`available`、`fs_type`
@@ -146,13 +153,13 @@
 | :--- | :--- |
 | `filter { ... }` | 惰性条件过滤（Stream -> Stream） |
 | `stat [{ 条件 }]` | 详情视图（等价于 `ls -l`：权限 / 大小 / 修改时间 / 名字）；带条件块时先过滤 |
-| `sort-by .field [--desc]` | 障碍算子：按字段稳定排序；升序 `Null` 最前、降序最后，非空键必须同类型 |
+| `sort-by .field [--desc]` | 障碍算子：按字段稳定排序；升序 `Null` 最前、降序最后，非空键必须同类型（Int / Float / Str / Bool；NaN 不可排序） |
 | `pick .f1 .f2` | 投影字段，产出普通 Record |
 | `take <n>` | 取前 n 个 |
 | `count` | 障碍算子：计数（只数 `Ok` 项），产出 `Int` |
 | `get .field` | 逐项取字段值作为新的流项 |
 
-已实现算子（`filter` / `take` / `count` / `pick` / `get` / `sort-by` / `text.lines`）的详细语义见 `README.md`「算子语义」「流错误语义」两节。字段引用必须写 `.field`（支持 `.a.b`），裸标识符报错。
+已实现算子（`filter` / `take` / `count` / `pick` / `get` / `sort-by` / `text.lines` / `text.grep`）的详细语义见 `README.md`「算子语义」「流错误语义」两节。字段引用必须写 `.field`（支持 `.a.b`），裸标识符报错。`take` 的个数可为 `$变量`；表达式支持单位字面量（`1KiB`=1024、`1MiB`=1024²、`1MB`=1000² 等）。
 
 ### 变量
 
@@ -184,8 +191,9 @@
 
 | 命令 | 优先级 | 作用 | 输出 |
 | :--- | :--- | :--- | :--- |
-| `text.grep --pattern <p> --in <paths>` | P1 | 找匹配行 | `List<text.match>` |
+| `text.grep --pattern <p> [--in <file>...]` | P1 | 字面子串逐行搜索（不给 --in 时读管道里的路径） | `text.match` 流 |
 | `text.lines [字符串]` | P1 | 按行拆（无参数拆管道里的 Str；有参数拆该字符串）；已实现 | `Stream<Str>` |
 
-`text.match`：`path`、`line_no`、`line`。
+`text.match` 已实现：`type_tag: "text.match"`、`path`、`line_no`（从 1 起）、`line`。
+`text.grep` 的 `--in` 只接受文件（不递归目录，可与 `fs.glob ... | filter { .type == File }` 配对）；不是正则、区分大小写。
 `text.lines` 用 Rust `str::lines()`：空串不产出、末尾换行不产生额外空行；非 Str 输入是 fatal。

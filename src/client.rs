@@ -463,6 +463,8 @@ mod tests {
         assert_eq!(format_item(&json!(24), "Fields"), "24");
         assert_eq!(format_item(&json!("abc"), "Name"), "abc");
         assert_eq!(format_item(&json!(null), "Detail"), "null");
+        // 与本地 render::scalar_text 对齐：0.0 不能显示成 0
+        assert!(format_item(&json!({"cpu_percent": 0.0}), "Fields").contains("0.0"));
     }
 
     #[test]

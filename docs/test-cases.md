@@ -2,8 +2,9 @@
 
 每条命令的典型用法与预期输出。前置条件：在项目根 `D:\Work\WorkPlan\rust\kria\Terminal` 下执行，`kria-terminal` 指向 `target/debug/kria-terminal.exe`（或加入 PATH）。
 
-> 最近同步：2026-12-25（字段必须写 `.field` + P0 算子 + `let` / `vars` / `fs.read` / `text.lines` / `run`）。
-> 输出中的时间戳、文件大小、会话 id、pid 随环境会变。新增算子的手工用例见第 10、11 节。
+> 最近同步：2026-12-28（新增写侧 `fs.write` / `fs.mkdir` / `fs.delete`、`fs.glob` / `text.grep`、
+> `process.list` / `sys.info`、单位字面量 `1MiB` 与 `take $n`）。
+> 输出中的时间戳、文件大小、会话 id、pid 随环境会变。手工用例见第 10、11、12 节。
 
 ## 1. 本地 REPL（无参数）
 
@@ -28,7 +29,7 @@ D:\Work\WorkPlan\rust\kria\Terminal
 
 ```text
 > fs.list src
-client.rs  context.rs  daemon.rs  expr.rs  fs_cmd.rs  ipc.rs  main.rs  ops.rs  path.rs  pipeline.rs  protocol.rs  render.rs  run_cmd.rs  session.rs  syntax.rs  test_support.rs  value.rs
+client.rs  context.rs  daemon.rs  expr.rs  fs_cmd.rs  ipc.rs  main.rs  ops.rs  path.rs  pipeline.rs  protocol.rs  render.rs  run_cmd.rs  search.rs  session.rs  syntax.rs  sys_cmd.rs  test_support.rs  value.rs
 ```
 
 ## 3. `fs.stat <path...>`
@@ -244,14 +245,14 @@ printf 'fs.list\nfs.list | stat { .type == Dir }\nfs.stat Cargo.toml\npwd\nexit\
 
 ## 10. P0 算子（take / count / pick / get / sort-by）
 
-以下对应当前 `src/` 目录（17 个源文件）；文件大小与 `fs.list` 枚举顺序随代码变化，升/降序断言以字段值为准。
+以下对应当前 `src/` 目录（19 个源文件）；文件大小与 `fs.list` 枚举顺序随代码变化，升/降序断言以字段值为准。
 
 | 案例 | 输入 | 预期 |
 | :--- | :--- | :--- |
 | take 短路 | `fs.list src \| take 2` | 只输出前两个名字（顺序由目录枚举决定） |
 | take 0 | `fs.list src \| take 0` | 无输出 |
 | 非法 take | `fs.list src \| take abc` | stderr: `错误: take 需要非负整数: abc` |
-| count | `fs.list src \| count` | 输出一个整数（当前为 `17`） |
+| count | `fs.list src \| count` | 输出一个整数（当前为 `19`） |
 | pick | `fs.list src \| filter { .type == File } \| sort-by .size --desc \| pick .name .size \| take 2` | 两段只含 `name` / `size` 的字段块（没有 `type_tag`）；当前第一段是 `pipeline.rs`、`ops.rs` |
 | get | `fs.list src \| get .name \| take 2` | 两个名字各占一行（标量输出不带 `Str(...)` 调试外衣） |
 | sort-by 升序 | `fs.list src \| sort-by .name \| get .name \| take 3` | `client.rs`、`context.rs`、`daemon.rs` |
@@ -303,3 +304,58 @@ printf 'fs.list\nfs.list | stat { .type == Dir }\nfs.stat Cargo.toml\npwd\nexit\
 
 Windows 上本项目环境的 `cmd.exe` 启动时会多打印一行 `Invalid macro definition.`（是机器环境问题，不是 `run` 的输出处理），
 所以手工用例用 `powershell.exe`；`run` 本身只负责直接起进程并捕获它的 stdout/stderr。
+
+## 12. 写侧 / 搜索 / 系统信息 / 语法补丁（2026-12-28）
+
+### 12.1 `fs.write` / `fs.mkdir` / `fs.delete`
+
+在临时目录 `<tmp>` 下测试，不要拿项目文件试 `--recursive`。
+
+| 案例 | 输入 | 预期 |
+| :--- | :--- | :--- |
+| 递归建目录 | `fs.mkdir "<tmp>\a\b"` | `fs.op-result`：`action mkdir`、`success true`、`error -`（Null）、`path` 回显传入路径 |
+| 写文本 | `fs.write "<tmp>\hello.txt" "hello"` | `action write`、`success true`；`fs.read` 读回 `hello` |
+| 覆盖 | 再 `fs.write "<tmp>\hello.txt" "bye"` | 内容变为 `bye`（不 append） |
+| 管道写 | `let text = "from pipe"`，然后 `$text \| fs.write "<tmp>\piped.txt"` | `success true`，文件内容 `from pipe` |
+| 管道要求恰好一个 Str | `fs.list "<空目录>" \| fs.write "<tmp>\x.txt"` | stderr：`错误: fs.write: 管道输入需要恰好一个 Str 项（实际 0 项）`；不创建文件 |
+| I/O 失败不是 Err | `fs.write "<tmp>\a" "x"`（目标是目录） | 仍是一个 `fs.op-result`：`success false`、`error` 为非空字符串 |
+| 删文件/空目录 | `fs.delete "<tmp>\hello.txt"` / `fs.delete "<tmp>\a"` | `success true`，文件/空目录消失 |
+| 非空目录保护 | `fs.delete "<tmp>\nonempty"` | `success false`，目录仍在；加 `--recursive` 才删 |
+| 危险开关 | `fs.delete --recursive "<tmp>\nonempty"` | `success true`，整棵目录树删除（**无人工确认，小心**） |
+| 参数校验 | `fs.write`、`fs.mkdir a b`、`fs.delete --nope a` | 命令级错误（不是 op-result） |
+
+### 12.2 `fs.glob` / `text.grep`
+
+| 案例 | 输入 | 预期 |
+| :--- | :--- | :--- |
+| 单层通配 | `fs.glob "src/*.rs" \| count` | 输出 `19`（当前 src 下 19 个 .rs） |
+| 递归通配 | `fs.glob "src/**/*.rs" \| count` | 也输出 `19`（`**` 可匹配零层目录） |
+| 问号 | `fs.glob "a?.txt"`（测试夹具里有 a1.txt / a12.txt） | 只匹配 `a1.txt` |
+| 无匹配 | `fs.glob "src/*.txt"` | 无输出（空流，不是错误） |
+| 产出 fs.entry | `fs.glob "src/*.rs" \| take 1` | Name 模式输出一个 `.rs` 文件名；可接 `filter { .type == File }` |
+| grep 字面量 | `fs.glob "src/*.rs" \| filter { .type == File } \| text.grep --pattern "pub fn execute_input" \| take 1` | 一条 `text.match`：`path ...\src\pipeline.rs`、`line_no` 为真实行号、`line` 是 `pub fn execute_input(...)` 那一行 |
+| grep --in | `text.grep --pattern "Kria" --in README.md \| take 2` | 两条 text.match（path README.md，line_no 1 与含 Kria 的后一行）；大小写敏感、非正则 |
+| 文件读不了 | `text.grep --pattern "x" --in "<不存在的文件>"` | 一条 `text.grep: <路径>: ...` 的 item 错误（不是 fatal） |
+| 用法错误 | `text.grep`、`text.grep --pattern x`（无 --in 且无管道输入）、`text.grep --pattern x --in` | 命令级错误 |
+
+### 12.3 `process.list` / `sys.info`
+
+| 案例 | 输入 | 预期 |
+| :--- | :--- | :--- |
+| 系统信息 | `sys.info` | 一个 `sys.info` Record：`os Windows`、`release`、`hostname`、`arch x86_64`、`uptime`（秒）；Fields |
+| 进程列表 | `process.list \| take 2` | 两条 `process.info` 字段块；`cmdline` 是 JSON 数组文本；`cpu_percent` 为小数 |
+| 过滤进程 | `process.list \| filter { .name == "cargo" } \| count` | 当前无 cargo 时输出 `0`；有则其数量 |
+| 用法错误 | `process.list x`、`sys.info x` | 命令级错误（不接受参数） |
+
+### 12.4 单位字面量与 `take $n`
+
+| 案例 | 输入 | 预期 |
+| :--- | :--- | :--- |
+| 二进制单位 | `let m = 1MiB`，然后 `vars get m` | `1048576` |
+| 十进制单位 | `let m = 1MB`，然后 `vars get m` | `1000000` |
+| 在条件里用 | `fs.list src \| filter { .size > 100KiB } \| get .name` | 只列出大于 102400 字节的文件 |
+| 未知单位 | `let x = 1XB` | stderr：`错误: 未知大小单位: XB`（命令级错误，不绑定） |
+| 变量个数 | `let n = 2`，然后 `fs.list src \| take $n` | 输出前两个名字 |
+| 零 | `let z = 0`，然后 `fs.list src \| take $z` | 无输出 |
+| 错误值 | `let label = "x"` 后 `fs.list src \| take $label` | stderr：`错误: take 需要非负整数: 变量 $label 不是 Int（Str("x")）` |
+| 未定义变量 | `fs.list src \| take $nope` | stderr：`错误: 变量不存在: nope` |

@@ -135,6 +135,10 @@ fn scalar_text(v: &Value) -> String {
         Value::Str(s) => s.clone(),
         Value::Int(n) => n.to_string(),
         Value::Bool(b) => b.to_string(),
+        // 与 JSON 数字的文本表示保持一致（0.0 而不是 0），本地与 --attach 输出才一样
+        Value::Float(f) => serde_json::Number::from_f64(*f)
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| f.to_string()),
         Value::Null => "null".to_string(),
         // 列表与嵌套对象在 Fields 里退化为紧凑 JSON，保证内容不丢
         Value::List(_) | Value::Record(_) => serde_json::to_string(&v.to_json())
@@ -210,6 +214,8 @@ mod tests {
         assert_eq!(scalar_text(&Value::Int(24)), "24");
         assert_eq!(scalar_text(&Value::Str("kria".into())), "kria");
         assert_eq!(scalar_text(&Value::Bool(true)), "true");
+        assert_eq!(scalar_text(&Value::Float(0.0)), "0.0");
+        assert_eq!(scalar_text(&Value::Float(2.5)), "2.5");
         assert_eq!(scalar_text(&Value::Null), "null");
     }
 
