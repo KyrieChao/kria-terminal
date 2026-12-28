@@ -4,9 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::json;
 
-use crate::context::Context;
-use crate::pipeline::execute_input;
-use crate::protocol::{Request, Response, endpoint_for, values_to_json};
+use crate::engine::context::Context;
+use crate::engine::pipeline::execute_input;
+use crate::session::protocol::{Request, Response, endpoint_for, values_to_json};
 use crate::session::{Session, SessionMeta, new_id, save_meta};
 
 /// 启动 daemon：创建会话、注册元数据、监听本地连接，直到进程被终止
@@ -35,7 +35,7 @@ pub fn run_session(label: String, tags: Vec<String>, cwd: Option<String>) -> Res
 
     println!("Kria 会话已启动: id={id} endpoint={endpoint}");
     println!("使用 --attach {id} 或 --agent 连接；Ctrl+C 结束");
-    let result = crate::ipc::serve(&endpoint, handler);
+    let result = crate::session::ipc::serve(&endpoint, handler);
     crate::session::remove_meta(&id);
     result
 }

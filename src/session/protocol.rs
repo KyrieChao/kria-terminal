@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
-use crate::value::Value;
+use crate::engine::value::Value;
 
 /// 本地 IPC 地址：Windows 用命名管道名，Unix 用 socket 文件路径
 pub fn endpoint_for(session_id: &str) -> String {

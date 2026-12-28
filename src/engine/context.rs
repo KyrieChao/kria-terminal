@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::value::Value;
+use crate::engine::value::Value;
 
 /// 项目根探测：显式项目文件（.kria_terminal.toml）优先，其次启发式标记，最后回退 start
 fn find_project_root(start: &Path) -> PathBuf {

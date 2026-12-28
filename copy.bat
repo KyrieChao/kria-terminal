@@ -5,15 +5,15 @@ set "SRC=D:\Work\WorkPlan\rust\kria\Terminal\target\debug\kria-terminal.exe"
 set "DST=D:\Work\WorkPlan\rust\kria\Terminal\kria-terminal.exe"
 
 if not exist "%SRC%" (
-    echo [ERROR] 找不到源文件: %SRC%
+    <nul set /p "=[ERROR] 找不到源文件: %SRC%"
     exit /b 1
 )
 
 copy /Y "%SRC%" "%DST%" >nul
 if errorlevel 1 (
-    echo [ERROR]
+    <nul set /p "=[ERROR]"
     exit /b 1
 )
 
-echo [OK]
+<nul set /p "=[OK]"
 endlocal

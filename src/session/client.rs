@@ -4,14 +4,14 @@ use std::io::{self, BufRead, Write};
 
 use serde_json::json;
 
-use crate::ipc::Client;
-use crate::protocol::Response;
+use crate::session::ipc::Client;
+use crate::session::protocol::Response;
 
 /// 探查会话是否仍存活：能连上 endpoint 才算活；连不上则清理残留注册文件
 pub fn probe_alive(meta: &crate::session::SessionMeta) -> bool {
     match Client::connect(&meta.endpoint) {
         Ok(mut c) => {
-            let probe = serde_json::to_string(&crate::protocol::Request::Attach {
+            let probe = serde_json::to_string(&crate::session::protocol::Request::Attach {
                 session: meta.id.clone(),
             })
             .unwrap_or_default();
@@ -97,7 +97,7 @@ pub fn attach(session_id: &str) -> Result<(), String> {
     let endpoint = meta.endpoint.clone();
     let mut client = Client::connect(&endpoint)?;
     // 先用 Attach 确认会话存活
-    let req = serde_json::to_string(&crate::protocol::Request::Attach {
+    let req = serde_json::to_string(&crate::session::protocol::Request::Attach {
         session: session_id.to_string(),
     })
     .map_err(|e| e.to_string())?;
@@ -125,7 +125,11 @@ pub fn attach(session_id: &str) -> Result<(), String> {
                 if input == "exit" {
                     break;
                 }
-                let req = serde_json::to_string(&crate::protocol::Request::Exec {
+                if input == "clear" {
+                    crate::engine::render::clear_screen();
+                    continue;
+                }
+                let req = serde_json::to_string(&crate::session::protocol::Request::Exec {
                     session: Some(session_id.to_string()),
                     input: input.to_string(),
                 })
@@ -216,7 +220,7 @@ fn format_item(item: &serde_json::Value, mode: &str) -> String {
             let modified = item
                 .get("modified")
                 .and_then(|v| v.as_i64())
-                .map(crate::fs_cmd::format_time)
+                .map(crate::engine::commands::fs_cmd::format_time)
                 .unwrap_or_else(|| "-".into());
             format!("{mode_s} {size:>10} {modified} {name}")
         }
@@ -258,7 +262,7 @@ fn fields_block_json(item: &serde_json::Value) -> String {
             ("mode", _) => item_mode_string(item),
             ("modified" | "accessed" | "created", serde_json::Value::Number(n)) => n
                 .as_i64()
-                .map(crate::fs_cmd::format_time)
+                .map(crate::engine::commands::fs_cmd::format_time)
                 .unwrap_or_else(|| "-".into()),
             (_, serde_json::Value::Null) => "-".to_string(),
             (_, serde_json::Value::String(s)) => s.clone(),
@@ -270,7 +274,7 @@ fn fields_block_json(item: &serde_json::Value) -> String {
 }
 
 fn is_fs_entry_json(v: &serde_json::Value) -> bool {
-    v.get("type_tag").and_then(|t| t.as_str()) == Some(crate::fs_cmd::FS_ENTRY_TAG)
+    v.get("type_tag").and_then(|t| t.as_str()) == Some(crate::engine::commands::fs_cmd::FS_ENTRY_TAG)
 }
 
 /// fs.entry 的 Name 模式文本：目录加 / 后缀
@@ -308,7 +312,7 @@ fn item_mode_string(item: &serde_json::Value) -> String {
                 .get("type")
                 .and_then(|t| t.as_str())
                 .unwrap_or("");
-            crate::fs_cmd::mode_string(bits, tp)
+            crate::engine::commands::fs_cmd::mode_string(bits, tp)
         }
         Some(serde_json::Value::String(s)) => s.clone(),
         _ => "-".to_string(),
@@ -336,12 +340,12 @@ pub fn agent_loop(default_session: Option<String>) -> Result<(), String> {
 /// 处理一条 Agent 请求：list / attach 直接读注册表或连会话；exec 转发给会话 daemon
 fn handle_agent_request(line: &str, default_session: Option<&str>) -> String {
     // 先用通用的 JSON 解析请求类型，若解析失败返回错误响应
-    let mut req = match serde_json::from_str::<crate::protocol::Request>(line) {
+    let mut req = match serde_json::from_str::<crate::session::protocol::Request>(line) {
         Ok(r) => r,
         Err(e) => return Response::err(format!("请求解析失败: {e}")).to_line(),
     };
     // exec 未带 session 时回落到 --session 绑定的默认会话
-    if let crate::protocol::Request::Exec { session, .. } = &mut req
+    if let crate::session::protocol::Request::Exec { session, .. } = &mut req
         && session.is_none()
     {
         *session = default_session.map(str::to_string);
@@ -351,11 +355,11 @@ fn handle_agent_request(line: &str, default_session: Option<&str>) -> String {
     }
 
     match req {
-        crate::protocol::Request::Free { session } => match free_session(&session) {
+        crate::session::protocol::Request::Free { session } => match free_session(&session) {
             Ok(()) => Response::ok(json!({ "freed": session })).to_line(),
             Err(e) => Response::err(e).to_line(),
         },
-        crate::protocol::Request::List { query } => {
+        crate::session::protocol::Request::List { query } => {
             let metas: Vec<_> = crate::session::load_all()
                 .into_iter()
                 .filter(|m| m.matches(query.as_deref()))
@@ -379,12 +383,12 @@ fn handle_agent_request(line: &str, default_session: Option<&str>) -> String {
                 .collect();
             Response::ok(json!(metas)).to_line()
         }
-        crate::protocol::Request::Attach { session } => match crate::session::load(&session) {
+        crate::session::protocol::Request::Attach { session } => match crate::session::load(&session) {
             Some(m) => {
                 // 尝试连一下确认 daemon 存活
                 match Client::connect(&m.endpoint) {
                     Ok(mut c) => {
-                        let probe = serde_json::to_string(&crate::protocol::Request::Attach {
+                        let probe = serde_json::to_string(&crate::session::protocol::Request::Attach {
                             session: session.clone(),
                         })
                         .unwrap_or_default();
@@ -406,7 +410,7 @@ fn handle_agent_request(line: &str, default_session: Option<&str>) -> String {
             }
             None => Response::err(format!("会话不存在: {session}")).to_line(),
         },
-        crate::protocol::Request::Exec {
+        crate::session::protocol::Request::Exec {
             session: Some(session_id),
             input,
         } => {
@@ -418,7 +422,7 @@ fn handle_agent_request(line: &str, default_session: Option<&str>) -> String {
                 Err(e) => return Response::err(e).to_line(),
             };
             // 重新序列化补全后的请求（session 已填好），再转发给 daemon
-            let forward = serde_json::to_string(&crate::protocol::Request::Exec {
+            let forward = serde_json::to_string(&crate::session::protocol::Request::Exec {
                 session: Some(session_id),
                 input,
             })
@@ -428,7 +432,7 @@ fn handle_agent_request(line: &str, default_session: Option<&str>) -> String {
                 Err(e) => Response::err(e).to_line(),
             }
         }
-        crate::protocol::Request::Exec { session: None, .. } => {
+        crate::session::protocol::Request::Exec { session: None, .. } => {
             Response::err("exec 需要 session 字段").to_line()
         }
     }

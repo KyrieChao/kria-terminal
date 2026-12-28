@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::value::{Stream, StreamError, Value};
+use crate::engine::value::{Stream, StreamError, Value};
 
 /// 把一个流收成 Vec，便于断言顺序、错误和产出项。
 pub fn collect(stream: Stream) -> Vec<Result<Value, StreamError>> {

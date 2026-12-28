@@ -1,18 +1,18 @@
 use std::collections::BTreeMap;
 
-use crate::context::{Context, home_dir};
-use crate::expr::{eval_with_vars, parse_expr};
-use crate::fs_cmd::{
+use crate::engine::context::{Context, home_dir};
+use crate::engine::expr::{eval_with_vars, parse_expr};
+use crate::engine::commands::fs_cmd::{
     fs_delete, fs_list, fs_mkdir, fs_read, fs_stat, fs_write, fs_write_from_stream,
 };
-use crate::ops::{
+use crate::engine::ops::{
     count_stream, filter_stream, get_stream, lines_stream, pick_stream, sort_by_stream, take_stream,
 };
-use crate::render::{RenderMode, render_stream};
-use crate::search::{fs_glob, text_grep};
-use crate::syntax::{self, Arg, Stage};
-use crate::sys_cmd::{process_list, sys_info};
-use crate::value::{Stream, StreamError, Value};
+use crate::engine::render::{RenderMode, render_stream};
+use crate::engine::commands::search::{fs_glob, text_grep};
+use crate::engine::syntax::{self, Arg, Stage};
+use crate::engine::commands::sys_cmd::{process_list, sys_info};
+use crate::engine::value::{Stream, StreamError, Value};
 
 /// 语句级执行结果：流 + 人侧渲染模式
 pub struct Execution {
@@ -150,9 +150,9 @@ pub fn execute_pipeline(stages: Vec<Stage>, ctx: &mut Context) -> Result<Stream,
             if !stage.args.is_empty() {
                 return Err(format!("{} 不接受参数", stage.cmd));
             }
-            let path = crate::expr::parse_var_path(&stage.cmd)?;
+            let path = crate::engine::expr::parse_var_path(&stage.cmd)?;
             has_input = true;
-            stream = match crate::expr::get_var(&ctx.vars, &path) {
+            stream = match crate::engine::expr::get_var(&ctx.vars, &path) {
                 Ok(value) => variable_source_stream(value.clone()),
                 // 变量引用是求值期错误：与表达式里 $missing 一样走 fatal 流错误
                 Err(e) => Box::new(std::iter::once(Err(StreamError::fatal(e)))),
@@ -299,7 +299,7 @@ pub fn execute_pipeline(stages: Vec<Stage>, ctx: &mut Context) -> Result<Stream,
                     return Err("run 需要程序名".into());
                 };
                 has_input = true;
-                crate::run_cmd::run_command(program, rest)
+                crate::engine::commands::run_cmd::run_command(program, rest)
             }
             "process.list" => {
                 if !stage.args.is_empty() {
@@ -447,10 +447,10 @@ pub fn execute_pipeline(stages: Vec<Stage>, ctx: &mut Context) -> Result<Stream,
                     } else {
                         format!("${raw}")
                     };
-                    let path = crate::expr::parse_var_path(&with_dollar)
+                    let path = crate::engine::expr::parse_var_path(&with_dollar)
                         .map_err(|e| format!("vars get: {e}"))?;
                     has_input = true;
-                    match crate::expr::get_var(&ctx.vars, &path) {
+                    match crate::engine::expr::get_var(&ctx.vars, &path) {
                         Ok(v) => Box::new(std::iter::once(Ok(v.clone()))),
                         Err(e) => Box::new(std::iter::once(Err(StreamError::fatal(e)))),
                     }
@@ -489,8 +489,8 @@ fn parse_unsigned_arg(
         return Err(format!("{cmd} 不接受 {{ }} 块"));
     };
     if text.starts_with('$') {
-        let path = crate::expr::parse_var_path(text)?;
-        let value = crate::expr::get_var(vars, &path)?;
+        let path = crate::engine::expr::parse_var_path(text)?;
+        let value = crate::engine::expr::get_var(vars, &path)?;
         return match value {
             Value::Int(n) if *n >= 0 => usize::try_from(*n)
                 .map_err(|_| format!("{cmd} 需要非负整数: 变量 {text} 太大")),
@@ -564,7 +564,7 @@ fn parse_grep_args(args: &[Arg]) -> Result<(String, Option<Vec<String>>), String
 fn parse_field_args(cmd: &str, args: &[Arg]) -> Result<Vec<Vec<String>>, String> {
     args.iter()
         .map(|arg| match arg.as_str() {
-            Some(text) => crate::expr::parse_field_path(text).map_err(|e| format!("{cmd}: {e}")),
+            Some(text) => crate::engine::expr::parse_field_path(text).map_err(|e| format!("{cmd}: {e}")),
             None => Err(format!("{cmd} 不接受 {{ }} 块")),
         })
         .collect()
@@ -592,7 +592,7 @@ fn parse_sort_by_args(args: &[Arg]) -> Result<(Vec<String>, bool), String> {
             return Err("sort-by 只能按一个字段排序".into());
         }
         field = Some(
-            crate::expr::parse_field_path(text).map_err(|e| format!("sort-by: {e}"))?,
+            crate::engine::expr::parse_field_path(text).map_err(|e| format!("sort-by: {e}"))?,
         );
     }
     let Some(field) = field else {
@@ -645,7 +645,7 @@ pub fn run_input(input: &str, ctx: &mut Context) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::syntax::parse;
+    use crate::engine::syntax::parse;
     use crate::test_support::{TempDir, collect};
 
     fn context_at(root: &std::path::Path) -> Context {
@@ -1948,5 +1948,12 @@ mod tests {
 
         assert!(execute_input("sys.info extra", &mut ctx).is_err());
         assert!(execute_input("process.list extra", &mut ctx).is_err());
+    }
+
+    #[test]
+    fn clear_is_a_repl_ui_command_not_an_engine_command() {
+        let mut ctx = context_at(std::path::Path::new("."));
+        let err = input_error("clear", &mut ctx);
+        assert!(err.contains("未知命令: clear"), "{err}");
     }
 }

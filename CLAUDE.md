@@ -134,46 +134,55 @@ fs.list "."
 
 旧文本 shell 与 GUI/VT/PTY 模块已删除（旧提交在 git 历史）；现在分两层：**共享执行引擎**（管道解析 + 执行，人与 Agent 共用）和**会话 / 进程间通信层**（常驻 daemon + 客户端入口）。
 
-### 共享执行引擎（文本命令入口）
+### 共享执行引擎（`src/engine/`，文本命令入口）
+
+分层：`engine` 不依赖 IPC / 会话层；`commands/` 是域命令实现。
 
 ```
-syntax.rs     Stage / Arg{Word,Path,Quoted,Block} + split_stages / tokenize / parse
-path.rs       is_path_like 跨平台路径形态识别（PathStyle::{Auto,Posix,Windows,Any}）
-value.rs      Value{Null,Bool,Int,Float,Str,List,Record} + Stream + StreamError{message,fatal} + CmpOp + compare（Null 比较语义）+ to_json
-expr.rs       Expr / ETok / lex_expr / ExprParser / parse_expr / eval_with_vars（filter/stat 条件）
-              + parse_field_path / parse_var_path（`.a.b` / `$a.b`）+ get_path / get_var（嵌套取值）；裸字段报错
-              + 单位字面量（1KiB=1024 / 1MiB=1024^2；1KB=1000 / 1MB=1000^2 …）
-context.rs    Context{project_root, vars: BTreeMap<String, Value>}（discover / cd）、find_project_root、relative_under、home_dir
-fs_cmd.rs     fs.list / fs.stat / fs.read → Stream；fs.write / fs.mkdir / fs.delete → fs.op-result；
-              fs_write_from_stream（恰好一个 Str）；record_for_path（供 glob/grep）；metadata_to_record；mode_string；format_time（本地时区）
-ops.rs        filter_stream（带变量环境）/ take_stream（惰性适配器）/ count_stream / pick_stream /
-              get_stream / sort_by_stream（障碍算子）/ lines_stream（text.lines）
-pipeline.rs   execute_input（语句级入口：let 或管道）+ execute_pipeline（返回惰性 Stream）+ scan_render_mode
-              + run_input（execute_input + render 的薄壳）
-render.rs     RenderMode{Name,Detail,Fields} + render_stream / detail_line / fields_block
-run_cmd.rs    run_command：External Batch，直接 Command 子进程，产出 command.result Record
-search.rs     fs.glob（*、?、** 匹配 + 有限定起点遍历，产出 fs.entry）+ text_grep（字面子串逐行，产出 text.match）
-sys_cmd.rs    process.list（process.info 流，按 pid 升序，cpu_percent Float）+ sys.info（os/release/hostname/arch/uptime）
+src/engine/
+  mod.rs        子模块声明
+  syntax.rs     Stage / Arg{Word,Path,Quoted,Block} + split_stages / tokenize / parse
+  path.rs       is_path_like 跨平台路径形态识别（PathStyle::{Auto,Posix,Windows,Any}）
+  value.rs      Value{Null,Bool,Int,Float,Str,List,Record} + Stream + StreamError{message,fatal} + CmpOp + compare（Null 比较语义）+ to_json
+  expr.rs       Expr / ETok / lex_expr / ExprParser / parse_expr / eval_with_vars（filter/stat 条件）
+                + parse_field_path / parse_var_path（`.a.b` / `$a.b`）+ get_path / get_var（嵌套取值）；裸字段报错
+                + 单位字面量（1KiB=1024 / 1MiB=1024^2；1KB=1000 / 1MB=1000^2 …）
+  context.rs    Context{project_root, vars: BTreeMap<String, Value>}（discover / cd）、find_project_root、relative_under、home_dir
+  ops.rs        filter_stream（带变量环境）/ take_stream（惰性适配器）/ count_stream / pick_stream /
+                get_stream / sort_by_stream（障碍算子）/ lines_stream（text.lines）
+  pipeline.rs   execute_input（语句级入口：let 或管道）+ execute_pipeline（返回惰性 Stream）+ scan_render_mode
+                + run_input（execute_input + render 的薄壳）
+  render.rs     RenderMode{Name,Detail,Fields} + render_stream / detail_line / fields_block + clear_screen
+  commands/
+    mod.rs      域命令模块声明
+    fs_cmd.rs   fs.list / fs.stat / fs.read → Stream；fs.write / fs.mkdir / fs.delete → fs.op-result；
+                fs_write_from_stream；record_for_path（供 glob/grep）；metadata_to_record；mode_string；format_time（本地时区）
+    run_cmd.rs  run_command：External Batch，直接 Command 子进程，产出 command.result Record
+    search.rs   fs.glob（*、?、** 匹配 + 有限定起点遍历，产出 fs.entry）+ text_grep（字面子串逐行，产出 text.match）
+    sys_cmd.rs  process.list（process.info 流，按 pid 升序，cpu_percent Float）+ sys.info（os/release/hostname/arch/uptime）
 ```
 
-### 会话与 Agent 入口（与人类入口共用同一执行引擎）
+### 会话与 Agent 入口（`src/session/`，与人类入口共用同一执行引擎）
 
 ```
-main.rs       CLI 分派：--new / --list / --attach / --agent / --free / --query；无参数走本地 REPL（不经 daemon）
-session.rs    SessionMeta（id/label/tags/project_root/pid/endpoint）、注册表 ~/.kria/sessions/<id>.json
-              （KRIA_SESSION_DIR 可覆盖）、Session{Context}、new_id
-protocol.rs   Request{List/Exec/Attach/Free} / Response{ok,data,error} JSON Lines 协议、endpoint_for、
-              values_to_json
-ipc.rs        本地 IPC：Windows 命名管道 / Unix socket，按行分隔 JSON，服务端每个连接一个线程
-daemon.rs     daemon::run_session：创建会话、写元数据、监听 IPC；exec_in_session 调 pipeline::execute_input
+src/main.rs   CLI 分派：--new / --list / --attach / --agent / --free / --query；无参数走本地 REPL（不经 daemon）；
+              模块根只声明 engine / session / cfg(test) test_support
+src/session/
+  mod.rs      SessionMeta（id/label/tags/project_root/pid/endpoint）、注册表 ~/.kria/sessions/<id>.json
+              （KRIA_SESSION_DIR 可覆盖）、Session{Context}、new_id（原 session.rs）
+  protocol.rs Request{List/Exec/Attach/Free} / Response{ok,data,error} JSON Lines 协议、endpoint_for、values_to_json
+  ipc.rs      本地 IPC：Windows 命名管道 / Unix socket，按行分隔 JSON，服务端每个连接一个线程
+  daemon.rs   daemon::run_session：创建会话、写元数据、监听 IPC；exec_in_session 调 engine::pipeline::execute_input
               （与人类 REPL 同一函数，含 let / 变量）并收集 items/errors
-client.rs     --list（存活探测并清理死会话）、--attach（交互式 REPL，转发 Exec）、--agent（JSON Lines 循环）、
-              --free（终止 daemon + 删元数据）；print_exec_result 做客户端侧渲染
+  client.rs   --list（存活探测并清理死会话）、--attach（交互式 REPL，转发 Exec）、--agent（JSON Lines 循环）、
+              --free（终止 daemon + 删元数据）；print_exec_result 做客户端侧渲染 + 本地 clear 清屏
+src/test_support.rs  仅测试编译（collect / counted_stream / TempDir）
 ```
 
 **架构要点**：`exec_in_session` 与本地 REPL 都走 `pipeline::execute_input` →（`let` 则单独处理）`execute_pipeline`，这是“两个入口、一个引擎”的落地方式；`execute_pipeline` 只负责分派与串流、返回 `Stream`，渲染与 stdout 在 `pipeline::run_input` / `render_stream`；客户端 `client.rs` 的 `print_exec_result` 是从 JSON 重新还原 Name/Detail/Fields 渲染（daemon 返回 JSON，不返回预渲染文本）。daemon 返回的 `cwd` 目前取 `std::env::current_dir()`（进程级），而 `cd` 在 `Context::cd` 里也是 `set_current_dir`，两者一致但意味着会话 cwd 是进程全局的。
 
 已实现命令与算子：`fs.list [path]`（默认 `.`）、`fs.read <path>`、`fs.write <path> [data]`、`fs.mkdir <path>`、`fs.delete <path> [--recursive]`、`fs.stat <path...>`、`fs.glob <pattern>`、`cd [path]`、`pwd`、`filter { 条件 }`、`stat [{ 条件 }]`（`ls -l` 风格详情视图）、`take <n>`（数值可用 `$变量`）、`count`、`pick .f1 .f2 ...`、`get .field`、`sort-by .field [--desc]`、`text.lines [字符串]`、`text.grep --pattern <p> [--in <file>...]`、`run <program> <args...>`、`process.list`、`sys.info`、`let name = ...`、`vars list/get/clear`、`exit`。
+**REPL 界面 / help**：`clear` 是 REPL 层界面命令，只在本地 REPL（main.rs）与 `--attach` 输入循环（client.rs）本地处理——输出 `render::CLEAR_SCREEN_SEQUENCE`（`\x1b[2J\x1b[H`）并 continue，不发送给 daemon、不进 `execute_input`、`--agent` exec 会得到 `未知命令: clear`。`--help` / `-h` 由 clap 提供（退出码 0）；`HELP_TEXT` 通过 `after_help` / `after_long_help` 列出 REPL 常用命令与示例。
 `fs.entry` 字段：`type_tag`（固定 `"fs.entry"`，领域对象标签）、`name`、`path`（绝对路径）、`relative_path`（相对项目根；根探测优先级：`.kria_terminal.toml` 显式文件 → `.git`/`Cargo.toml`/`package.json` 等标记 → cwd 回退）、`size`、`type`（`File`/`Dir`/`Symlink`）、`mode`（权限位 `Int`，八进制权限值在 JSON 里表现为十进制）、`modified`、`accessed`、`created`、`symlink_target`（时间字段缺省/非链接/跨盘符为 `Null`；`fs.stat` 与 `fs.list` 都不跟随符号链接）。`readonly` 已删除——可由 `mode` 推出。人侧渲染把 `mode` 位转回 rwx 串。
 
 **算子语义（已实现）**：字段引用强制 `.field` 并支持 `.a.b`；`pick` 产出只含所选字段的普通 Record（不自动保留 `type_tag`，显式选 `.type_tag` 时照常保留）；`count` 产出 `Int`；`get` 逐项取字段值；`take` 凑够 n 项即短路；`count` / `sort-by` 收齐上游，`sort-by` 稳定排序且升序 `Null` 最前、降序最后，非空键必须同类型（Int / Float / Str / Bool；NaN 不可排序）；`Value::Float` 支持 JSON 数字、比较与排序（暂无浮点字面量）。
@@ -218,7 +227,7 @@ client.rs     --list（存活探测并清理死会话）、--attach（交互式 
 
 ### 测试布局
 
-- 单元测试写在**模块内部**（`#[cfg(test)] mod tests`）：`path.rs`（路径形态）、`expr.rs`（字段/变量规则、嵌套求值、单位字面量）、`ops.rs`（算子惰性与错误语义、text.lines、Float 排序）、`pipeline.rs`（分派、渲染模式、`let`/`vars`、`fs.read`/`text.lines`、`run`、写侧、glob/grep、process.list/sys.info 等临时目录端到端）、`run_cmd.rs`、`search.rs`（glob 匹配）、`sys_cmd.rs`（process.list/sys.info）、`value.rs`（List/Float to_json）、`render.rs`、`client.rs`（字段块格式化）。测试专用工具在 `src/test_support.rs`（`#[cfg(test)]`）。会话 / IPC / daemon 侧目前没有自动化测试（由手工 `--agent` 实跑覆盖）。
+- 单元测试写在**模块内部**（`#[cfg(test)] mod tests`）：`engine/path.rs`（路径形态）、`engine/expr.rs`（字段/变量规则、嵌套求值、单位字面量）、`engine/ops.rs`（算子惰性与错误语义、text.lines、Float 排序）、`engine/pipeline.rs`（分派、渲染模式、`let`/`vars`、`fs.read`/`text.lines`、`run`、写侧、glob/grep、process.list/sys.info 等临时目录端到端）、`engine/commands/{run_cmd,search,sys_cmd}.rs`、`engine/value.rs`（List/Float to_json）、`engine/render.rs`、`session/client.rs`（字段块格式化）。测试专用工具在 `src/test_support.rs`（`#[cfg(test)]`）。会话 / IPC / daemon 侧目前没有自动化测试（由手工 `--agent` 实跑覆盖）。
 - crate 是 **bin-only**（无 `src/lib.rs`），测试过滤直接 `cargo test <子串>`，**不要用 `--lib` / `--bin`**。
 
 ### 参考文档

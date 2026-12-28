@@ -1,9 +1,16 @@
+//! 会话与进程间通信层：会话注册表 / Session 状态，以及 protocol / ipc / daemon / client。
+
+pub mod client;
+pub mod daemon;
+pub mod ipc;
+pub mod protocol;
+
 use std::fs;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::context::Context;
+use crate::engine::context::Context;
 
 /// 会话元数据：写进磁盘注册表，供 Agent / 客户端发现与匹配
 #[derive(Debug, Clone, Serialize, Deserialize)]

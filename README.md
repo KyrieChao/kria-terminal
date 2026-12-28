@@ -27,12 +27,13 @@
 | `get .field` | 逐项取出字段值作为新的流项 | `fs.list \| get .name` |
 | `sort-by .field [--desc]` | 按字段稳定排序，`--desc` 降序 | `fs.list \| sort-by .size --desc` |
 | `text.lines [字符串]` | 无参数：拆管道里的 Str；有参数：直接拆该字符串 | `fs.read README.md \| text.lines` |
-| `text.grep --pattern <p> [--in <file>...]` | 按字面子串逐行搜索文件，产出 `text.match`（path / line_no / line） | `fs.glob "src/*.rs" \| text.grep --pattern todo` |
+| `text.grep --pattern <p> [--in <file>...]` | 按字面子串逐行搜索文件，产出 `text.match`（path / line_no / line） | `fs.glob "src/**/*.rs" \| text.grep --pattern todo` |
 | `run <program> <args...>` | 直接起外部程序（不经 shell），产出 `command.result` | `run git --version` |
 | `process.list` | 进程快照流（`process.info`），按 pid 升序 | `process.list \| filter { .name == "cargo" }` |
 | `sys.info` | 单个 `sys.info` Record（os / release / hostname / arch / uptime） | `sys.info` |
 | `let name = ...` | 定义会话变量（行首**语句**，不进管道） | `let minSize = 1024` |
 | `vars list` / `vars get <name>` / `vars clear` | 列出 / 取一个 / 清空会话变量 | `vars get minSize` |
+| `clear` | 清屏（仅本地 REPL 与 `--attach` 的输入循环；不进引擎 / daemon / `--agent`） | `clear` |
 | `exit` | 退出 REPL | `exit` |
 
 ### 管道与惰性流
@@ -208,6 +209,9 @@ cargo test                        # 运行测试
 printf 'pwd\nfs.list\nfs.list | stat {.type == File}\nexit\n' | ./target/debug/kria-terminal.exe
 ```
 
+`--help` / `-h` 打印全部 CLI 选项以及 REPL 常用命令与示例；在本地 REPL 或 `--attach`
+里输入 `clear` 清屏、`exit` 退出（`clear` 是 REPL 层的界面命令，不是执行引擎命令）。
+
 ## 示例
 
 ```text
@@ -227,20 +231,20 @@ relative_path  src\main.rs
 name           main.rs
 type           File
 ...
-> fs.list src | sort-by .size --desc | pick .name .size | take 2
+> fs.list src/engine | sort-by .size --desc | pick .name .size | take 2
 name           pipeline.rs
-size           77891
+size           78336
 name           ops.rs
-size           36515
+size           36563
 ```
 
 变量、读取文本与外部命令：
 
 ```text
 > let minSize = 50
-> fs.list src | filter { .size > $minSize } | sort-by .size --desc | pick .name .size | take 1
+> fs.list src/engine | filter { .size > $minSize } | sort-by .size --desc | pick .name .size | take 1
 name           pipeline.rs
-size           77891
+size           78336
 > let text = fs.read README.md
 > $text | text.lines | take 1
 # Kria-Terminal
@@ -305,27 +309,35 @@ printf '{"cmd":"list"}\n' | ./target/debug/kria-terminal.exe --agent
 
 ## 目录结构
 
-| 文件 | 职责 |
-| :--- | :--- |
-| `src/main.rs` | CLI 参数与入口分派（`--new` / `--list` / `--attach` / `--agent` / 本地 REPL） |
-| `src/syntax.rs` | 阶段切分与参数分词（`Stage` / `Arg`） |
-| `src/path.rs` | 跨平台路径形态识别 |
-| `src/value.rs` | `Value` 对象模型（含 `List`、`Float`）、`Stream`、`StreamError`、比较语义、`to_json` |
-| `src/expr.rs` | 条件表达式词法、语法与求值（含单位字面量）；`.field` / `$变量` 路径解析（`parse_field_path` / `parse_var_path` / `get_path` / `get_var`） |
-| `src/context.rs` | 会话上下文 `Context { project_root, vars }`、项目根探测 |
-| `src/fs_cmd.rs` | `fs.list` / `fs.stat` / `fs.read` / `fs.write` / `fs.mkdir` / `fs.delete` 实现、op-result 与本地时间格式化 |
-| `src/ops.rs` | `filter` / `take` / `count` / `pick` / `get` / `sort-by` / `text.lines` 算子 |
-| `src/pipeline.rs` | `execute_input` 语句级入口（`let` 与管道）、`execute_pipeline` 分派、渲染模式扫描、`run_input` |
-| `src/render.rs` | 三种渲染模式（`Name` / `Detail` / `Fields`） |
-| `src/run_cmd.rs` | `run` 外部批处理：直接起子进程，产出 `command.result` |
-| `src/search.rs` | `fs.glob` 的路径匹配/遍历，`text.grep` 的逐行子串查找与 `text.match` |
-| `src/sys_cmd.rs` | `process.list` / `sys.info`：基于 `sysinfo` 的只读系统信息对象 |
-| `src/session.rs` | `SessionMeta` / 注册表读写 / `Session`（当前只持有 `Context`） |
-| `src/protocol.rs` | Agent JSON Lines 协议（`Request` / `Response`）与本地 IPC 端点名 |
-| `src/ipc.rs` | 本地进程间通信：Windows 命名管道 / Unix socket |
-| `src/daemon.rs` | 常驻会话 daemon，处理 Agent 的 `list` / `attach` / `exec` |
-| `src/client.rs` | 客户端：`--list`、`--attach` 交互 REPL、`--agent` JSON 循环 |
-| `src/test_support.rs` | 仅测试编译的小工具：收集流、计数源、临时目录夹具 |
+能力分三层：**engine**（共享执行引擎，不依赖 IPC）→ **session**（会话与进程间通信）→ **main**（CLI 入口）。
+
+```text
+src/
+├─ main.rs              CLI 参数/分派、本地 REPL、--help 文本
+├─ test_support.rs      仅测试编译的小工具（collect / counted_stream / TempDir）
+├─ engine/              共享执行引擎（人与 Agent 共用，不依赖 IPC）
+│  ├─ mod.rs            子模块声明
+│  ├─ syntax.rs         Stage / Arg 分词与阶段切分
+│  ├─ path.rs           跨平台路径形态识别
+│  ├─ value.rs          Value / Stream / StreamError / compare / to_json
+│  ├─ expr.rs           表达式词法/语法/求值、字段与变量路径、单位字面量
+│  ├─ context.rs        Context { project_root, vars }、项目根探测
+│  ├─ ops.rs            filter / take / count / pick / get / sort-by / text.lines
+│  ├─ pipeline.rs       execute_input（let 或管道）、execute_pipeline、渲染模式、run_input
+│  ├─ render.rs         Name / Detail / Fields 渲染 + clear_screen
+│  └─ commands/         域命令
+│     ├─ mod.rs
+│     ├─ fs_cmd.rs      fs.list / fs.stat / fs.read / fs.write / fs.mkdir / fs.delete / op-result
+│     ├─ run_cmd.rs     run → command.result
+│     ├─ search.rs      fs.glob + text.grep → text.match
+│     └─ sys_cmd.rs     process.list + sys.info
+└─ session/             会话与进程间通信层
+   ├─ mod.rs            SessionMeta / 注册表读写 / Session（原 session.rs）
+   ├─ protocol.rs       Request / Response 与 endpoint_for
+   ├─ ipc.rs            Windows 命名管道 / Unix socket
+   ├─ daemon.rs         常驻会话 daemon，处理 list / attach / exec
+   └─ client.rs         --list / --attach / --agent 客户端
+```
 
 ## 测试
 

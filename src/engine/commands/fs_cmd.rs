@@ -4,8 +4,8 @@ use std::io;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-use crate::context::relative_under;
-use crate::value::{Stream, StreamError, Value};
+use crate::engine::context::relative_under;
+use crate::engine::value::{Stream, StreamError, Value};
 
 /// 目录项领域对象的类型标签；渲染层按它识别对象，而不是猜字段形状
 pub const FS_ENTRY_TAG: &str = "fs.entry";

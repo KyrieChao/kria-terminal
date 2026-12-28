@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use sysinfo::{ProcessesToUpdate, System};
 
-use crate::value::{Stream, StreamError, Value};
+use crate::engine::value::{Stream, StreamError, Value};
 
 pub const PROCESS_INFO_TAG: &str = "process.info";
 pub const SYS_INFO_TAG: &str = "sys.info";

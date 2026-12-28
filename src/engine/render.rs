@@ -1,7 +1,18 @@
 use std::collections::BTreeMap;
 
-use crate::fs_cmd::{FS_ENTRY_TAG, format_time};
-use crate::value::{Stream, Value};
+use crate::engine::commands::fs_cmd::{FS_ENTRY_TAG, format_time};
+use crate::engine::value::{Stream, Value};
+
+/// `clear` 在 REPL 里输出的 ANSI 序列：清屏 + 光标回到左上角
+pub const CLEAR_SCREEN_SEQUENCE: &str = "\x1b[2J\x1b[H";
+
+/// 人类交互式 REPL 的 `clear`。只由本地 REPL 与 `--attach` 的输入循环调用；
+/// 它不是执行引擎命令，daemon / `--agent` 的 exec 都不认识它。
+pub fn clear_screen() {
+    use std::io::Write;
+    print!("{CLEAR_SCREEN_SEQUENCE}");
+    let _ = std::io::stdout().flush();
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RenderMode {
@@ -122,7 +133,7 @@ fn display_mode(fields: &BTreeMap<String, Value>) -> String {
     match fields.get("mode") {
         Some(Value::Int(bits)) => {
             let tp = display_field(fields, "type");
-            crate::fs_cmd::mode_string(*bits, &tp)
+            crate::engine::commands::fs_cmd::mode_string(*bits, &tp)
         }
         Some(Value::Str(s)) => s.clone(),
         _ => "-".to_string(),
@@ -217,6 +228,7 @@ mod tests {
         assert_eq!(scalar_text(&Value::Float(0.0)), "0.0");
         assert_eq!(scalar_text(&Value::Float(2.5)), "2.5");
         assert_eq!(scalar_text(&Value::Null), "null");
+        assert_eq!(CLEAR_SCREEN_SEQUENCE, "\x1b[2J\x1b[H");
     }
 
     #[test]

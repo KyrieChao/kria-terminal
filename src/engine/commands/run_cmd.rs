@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use crate::value::{Stream, StreamError, Value};
+use crate::engine::value::{Stream, StreamError, Value};
 
 pub const COMMAND_RESULT_TAG: &str = "command.result";
 

@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::fs_cmd::record_for_path;
-use crate::value::{Stream, StreamError, Value};
+use crate::engine::commands::fs_cmd::record_for_path;
+use crate::engine::value::{Stream, StreamError, Value};
 
 pub const TEXT_MATCH_TAG: &str = "text.match";
 

@@ -9,8 +9,8 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use crate::expr::{Expr, eval_with_vars};
-use crate::value::{Stream, StreamError, Value};
+use crate::engine::expr::{Expr, eval_with_vars};
+use crate::engine::value::{Stream, StreamError, Value};
 
 /// 过滤算子：对每个 Record 求值条件，true 才放行（惰性，拉一个判一个）
 /// 程序性错误（类型不匹配、非 Record）中止流：产出该错误后不再等待后续项
@@ -140,7 +140,7 @@ pub fn pick_stream(mut input: Stream, fields: Vec<Vec<String>>) -> Stream {
             Ok(Value::Record(source)) => {
                 let mut picked = BTreeMap::new();
                 for path in &fields {
-                    let value = match crate::expr::get_path(&source, path) {
+                    let value = match crate::engine::expr::get_path(&source, path) {
                         Ok(v) => v.clone(),
                         Err(e) => {
                             stopped = true;
@@ -180,7 +180,7 @@ pub fn get_stream(mut input: Stream, field: Vec<String>) -> Stream {
                 }
                 Some(Err(e))
             }
-            Ok(Value::Record(fields)) => match crate::expr::get_path(&fields, &field) {
+            Ok(Value::Record(fields)) => match crate::engine::expr::get_path(&fields, &field) {
                 Ok(value) => Some(Ok(value.clone())),
                 Err(e) => {
                     stopped = true;
@@ -309,7 +309,7 @@ pub fn sort_by_stream(mut input: Stream, field: Vec<String>, desc: bool) -> Stre
                         break;
                     }
                     Err(e) => errors.push(e),
-                    Ok(Value::Record(fields)) => match crate::expr::get_path(&fields, &field) {
+                    Ok(Value::Record(fields)) => match crate::engine::expr::get_path(&fields, &field) {
                         Ok(key) => records.push((key.clone(), Value::Record(fields))),
                         Err(e) => {
                             fatal = Some(StreamError::fatal(e));
@@ -374,7 +374,7 @@ pub fn sort_by_stream(mut input: Stream, field: Vec<String>, desc: bool) -> Stre
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::expr::{parse_expr, parse_field_path};
+    use crate::engine::expr::{parse_expr, parse_field_path};
     use crate::test_support::collect;
 
     fn rec(pairs: &[(&str, Value)]) -> Value {
